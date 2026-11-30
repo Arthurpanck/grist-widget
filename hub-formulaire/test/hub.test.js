@@ -315,13 +315,40 @@ describe("Lecture", () => {
     await closeHub(hub);
   });
 
-  it("tient dans un cadre étroit, sans défilement horizontal", async () => {
-    const layout = hubLayout({ kind: "page", page: 2 }, { kind: "page", page: 3 }, { kind: "page", page: 4 });
-    const hub = await openHub({ layout, width: 360 });
+  it("devient une liste lisible sur téléphone : colonnes empilées, tuiles en lignes faciles à toucher", async () => {
+    const layout = hubLayout(
+      { kind: "page", page: 2, description: "Indicateurs de la semaine" },
+      { kind: "page", page: 3, label: "Projets en cours" },
+      { kind: "page", page: 4 },
+    );
+    const hub = await openHub({ layout, readonly: true, width: 390 });
     const { frame } = hub;
     await frame.locator("a.test-hub-tile").first().waitFor();
-    const overflow = await frame.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-    assert.ok(overflow <= 0, `débordement de ${overflow} px`);
+    const page = await frame.evaluate(() => ({
+      overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      tiles: [...document.querySelectorAll(".test-hub-tile")].map((tile) => {
+        const box = tile.getBoundingClientRect();
+        const icon = tile.querySelector(".test-hub-icon").getBoundingClientRect();
+        return { left: box.left, width: box.width, height: box.height, iconBeside: icon.height === box.height - 2 };
+      }),
+    }));
+    assert.ok(page.overflow <= 0, `débordement de ${page.overflow} px`);
+    // Les trois colonnes sont empilées : chaque tuile prend la largeur du téléphone.
+    assert.deepEqual(new Set(page.tiles.map(tile => tile.left)).size, 1);
+    assert.ok(page.tiles.every(tile => tile.width > 300), JSON.stringify(page.tiles));
+    // Une ligne par bouton, icône à gauche, d'au moins 48 px de haut pour le doigt.
+    assert.ok(page.tiles.every(tile => tile.iconBeside && tile.height >= 48 && tile.height < 110), JSON.stringify(page.tiles));
+    await closeHub(hub);
+  });
+
+  it("garde les colonnes côte à côte sur un écran large", async () => {
+    const layout = hubLayout({ kind: "page", page: 2 }, { kind: "page", page: 3 }, { kind: "page", page: 4 });
+    const hub = await openHub({ layout, readonly: true, width: 1280 });
+    const { frame } = hub;
+    await frame.locator("a.test-hub-tile").first().waitFor();
+    const tiles = await frame.locator(".test-hub-tile").evaluateAll(all => all.map(tile => tile.getBoundingClientRect()));
+    assert.equal(new Set(tiles.map(tile => tile.top)).size, 1);
+    assert.equal(new Set(tiles.map(tile => tile.left)).size, 3);
     await closeHub(hub);
   });
 });

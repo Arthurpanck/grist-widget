@@ -35,7 +35,10 @@ affichés ; « Vers un site web » ajoute un lien externe.
    le vert du bouton « Envoyer » des formulaires.
 6. **Terminé** affiche le hub tel que le voient les lecteurs. Les paragraphes, sections et colonnes
    passent par le rendu des formulaires publiés de Grist (`FormRenderer`).
-7. Si la page ou le formulaire d'un bouton est supprimé du document, le bouton reste, grisé et sans
+7. Sur téléphone (cadre de moins de 576 px, le seuil « très petit écran » de Grist), le hub en lecture
+   devient une liste : les colonnes s'empilent et chaque bouton prend toute la largeur, icône à
+   gauche et texte à droite, sur une ligne d'au moins 72 px de haut, facile à toucher.
+8. Si la page ou le formulaire d'un bouton est supprimé du document, le bouton reste, grisé et sans
    lien, avec « Page à choisir » ou « Formulaire à choisir » s'il n'a pas de texte. C'est le principe
    du Formulaire, qui retire les questions dont la colonne a été supprimée (`cleanFormLayoutSpec`).
 
@@ -48,7 +51,7 @@ pour tout widget, cliquez ensuite sur **Enregistrer** dans le menu du widget.
 | | Fichiers | Lignes |
 |---|---|---|
 | **Copié de grist-core** (`src/grist/`, Apache-2.0) : l'éditeur de formulaires (`Forms/Model`, `Editor`, `Paragraph`, `Section`, `Columns`, `styles`), le rendu des formulaires publiés (`FormRenderer`), et tout ce qu'ils importent : commandes et raccourcis, traductions (i18next), infobulles, menus, icônes, boutons, thème, adresses… | 131 | ≈ 35 000 |
-| **Retouches de ces fichiers** (`tools/grist.patch`), comme Grist Labs les ferait : le type de bloc « Button » et son rendu en lecture dans `FormRenderer.ts`, le libellé « Colonne » dans `Columns.ts` | 2 | 22 modifiées |
+| **Retouches de ces fichiers** (`tools/grist.patch`), comme Grist Labs les ferait : le type de bloc « Button » et son rendu en lecture dans `FormRenderer.ts`, les colonnes empilées et les marges réduites sur téléphone dans `FormRendererCss.ts`, le libellé « Colonne » dans `Columns.ts` | 3 | 36 modifiées |
 | **Adapté de grist-core** (`src/shims/`) : `Forms/Menu.ts` (« Nouveau bouton » et ses sous-menus au lieu de « Nouvelle question ») et `Forms/elements.ts` (liste des blocs) | 2 | ≈ 180 |
 | **Remplacés** (`src/shims/`), car liés à l'application ou au document Grist : `Forms/FormView` et `ui/App` (servent seulement de types), `Forms/Field` (une question = une colonne de table) | 3 | ≈ 25 |
 | **Propre au hub** (`src/hub/`) : bloc Bouton (`Button.ts`), les trois destinations (`destinations.ts`), vue d'édition (`HubView.ts`, reprend `FormView`), tuile (`tile.ts`), hub en lecture (`HubPage.ts`), pages et formulaires du document (`HubContext.ts`), démarrage et liaison avec Grist (`main.ts`) | 7 | ≈ 1 000 |
@@ -88,8 +91,8 @@ Comme pour le code de Grist :
 - `npm test` reconstruit le widget puis lance les tests (`test/hub.test.js`), écrits sur le modèle de
   ceux du Formulaire (`test/nbrowser/FormView1.ts` dans grist-core). Ils ouvrent le widget dans
   Chromium, dans une page qui imite Grist avec un document fictif, et l'utilisent comme un
-  utilisateur : édition, sections, lecture, destinations supprimées, lecteur, accès limité, cadre
-  étroit. Playwright doit disposer de Chromium (`npx playwright install chromium`).
+  utilisateur : édition, sections, lecture, destinations supprimées, lecteur, accès limité,
+  téléphone. Playwright doit disposer de Chromium (`npx playwright install chromium`).
 
 `.github/workflows/hub-formulaire.yml` lance ces contrôles à chaque modification du dossier, et
 vérifie que les fichiers construits et versionnés (`dist/`, `locales/`, `index.html`) correspondent

@@ -4,7 +4,7 @@
  */
 import { FormLayoutNode, FormRenderer } from "app/client/components/FormRenderer";
 import { HubContext } from "app/client/hub/HubContext";
-import { theme } from "app/client/ui2018/cssVars";
+import { mediaXSmall, theme } from "app/client/ui2018/cssVars";
 
 import { dom, Observable, styled } from "grainjs";
 
@@ -39,4 +39,11 @@ const cssBody = styled("div", `
   display: flex;
   flex-direction: column;
   gap: 16px;
+  /* Sur téléphone : marges réduites, pour laisser la largeur aux boutons, et texte un peu plus grand. */
+  @media ${mediaXSmall} {
+    & {
+      padding: 16px 12px;
+      font-size: 15px;
+    }
+  }
 `);

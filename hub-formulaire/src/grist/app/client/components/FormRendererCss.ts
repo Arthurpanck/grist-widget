@@ -37,9 +37,15 @@ export const section = styled("div", `
   margin-top: 12px;
   margin-bottom: 24px;
 
-  & > div + div {
+  & > div + div, & > a + a, & > a + div, & > div + a {
     margin-top: 8px;
     margin-bottom: 12px;
+  }
+
+  @media ${mediaXSmall} {
+    & {
+      padding: 16px 12px;
+    }
   }
 `);
 
@@ -47,6 +53,14 @@ export const columns = styled("div", `
   display: grid;
   grid-template-columns: repeat(var(--grist-columns-count), 1fr);
   gap: 16px;
+
+  /* On phones, columns are stacked: side by side they are too narrow to read. */
+  @media ${mediaXSmall} {
+    & {
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+  }
 `);
 
 export const submitButtons = styled("div", `
