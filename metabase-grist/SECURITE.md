@@ -1,9 +1,9 @@
 # Sécuriser l'accès de Metabase aux données Grist
 
-Cette note combine des tests (Grist `latest` avec base PostgreSQL, Metabase v0.65.7.3, novembre 2026) et les
+Cette note combine des tests (Grist `latest` avec base PostgreSQL, Metabase v0.65.7.3, novembre et décembre 2026) et les
 pratiques habituelles pour brancher un outil de BI sur les données d'une application.
 
-## 1. Faut-il passer par la base PostgreSQL de Grist ? Non.
+## 1. Faut-il passer par la base PostgreSQL de Grist ? Pas pour les données ; un seul usage étroit pour les droits.
 
 Grist utilise deux sortes de bases :
 
@@ -17,16 +17,33 @@ complet de la base ne contient **aucune** valeur métier (0 occurrence de « Gra
 26 tables de PostgreSQL sont `users`, `orgs`, `workspaces`, `docs`, `acl_rules`, `groups`, `service_accounts`,
 `secrets`, etc.
 
-Il ne faut surtout pas donner à Metabase un accès à cette base, pour deux raisons :
+Il ne faut surtout pas donner à **Metabase** un accès à cette base, pour deux raisons :
 - elle ne lui servirait à rien : aucune donnée métier ne s'y trouve ;
 - **les clés API y sont stockées en clair** (colonne `users.api_key`). Pouvoir la lire, c'est pouvoir se faire passer
   pour n'importe quel utilisateur Grist, propriétaires et administrateurs compris. La table `secrets` contient aussi
   des secrets de documents, comme ceux des webhooks.
 
-Cette base doit être réservée au pod Grist : son propre rôle PostgreSQL, et une NetworkPolicy qui n'accepte que Grist.
-
 L'accès aux données passe donc **par Grist lui-même**, avec son API et ses contrôles d'accès. C'est ce que fait le
 connecteur.
+
+**La seule exception : savoir qui est propriétaire de quoi.** C'est bien dans cette base que Grist range les
+partages, et son API ne les montre qu'aux éditeurs et propriétaires de chaque document. Le service de publication
+(`grist-metabase-sync`, README §3) les lit donc ici, avec un rôle PostgreSQL à part, `grist_metabase_ro`
+(`sync/grist-db-role.sql`) :
+
+| Ce que le rôle peut faire (testé) | Résultat |
+|---|---|
+| Lire `acl_rules(doc_id, group_id)`, `groups(id, name)`, `group_groups`, `group_users`, `logins(user_id, email)` | Oui : c'est la chaîne « document → groupe propriétaires → groupes hérités → e-mails » |
+| Lire `users` (clés API), `secrets`, `docs` (noms des documents), toute autre colonne de `logins` | **Refusé** (`permission denied`) |
+| Écrire, créer une table, même en forçant une transaction en écriture | **Refusé** |
+
+Ce rôle voit donc des identifiants de documents et les adresses e-mail des membres, rien d'autre. La requête du
+service a été comparée à la réponse de Grist (`/api/docs/:id/access`) sur 12 documents avec partages directs,
+hérités de l'équipe, hérités d'un dossier et héritage coupé : aucun écart (`tests/owners_test.py`). Elle dépend du
+schéma interne de Grist : rejouez ce test à chaque montée de version de Grist.
+
+La base de Grist reste fermée à tout le reste : une NetworkPolicy qui n'accepte que Grist et le service de
+publication, et jamais Metabase.
 
 ## 2. Les pratiques habituelles, appliquées à Grist
 
@@ -43,9 +60,23 @@ Les guides de Metabase et la plupart des retours d'expérience convergent sur la
 | **Droits côté BI** : groupes, SSO, SQL natif restreint | Permissions Metabase par base (un document = une base) pour des groupes issus du SSO. Le **SQL natif** est réservé à quelques personnes : aucun filtrage par ligne ne s'y applique, même en édition payante |
 | **Audit** | Côté Grist, les appels sont journalisés au nom du compte de service. Côté Metabase, les journaux d'audit sont dans l'édition Pro/Enterprise |
 
-## 3. Le compte de service Grist (testé)
+## 3. L'identité Grist utilisée par Metabase (testé)
 
-Grist propose des comptes de service, **désactivés par défaut** : il faut définir
+**Avec le service de publication** (README §3), un seul compte suffit : un compte Grist ordinaire, par exemple
+`metabase-lecteur`, ajouté à l'espace d'équipe avec le rôle **Lecteur**. Constaté :
+
+| Test avec la clé de ce compte | Résultat |
+|---|---|
+| Lister et télécharger les documents de l'équipe | 200 pour tous ceux qui héritent des droits de l'équipe |
+| Document ou dossier dont l'héritage est coupé (« privé ») | **403** : le document n'est pas publié, ou est retiré de Metabase au passage suivant. Pour le publier quand même, son propriétaire le partage en lecteur au compte |
+| Voir qui a accès à un document | Il ne voit que lui-même, d'où la lecture des propriétaires dans PostgreSQL (§1) |
+| Écrire dans un document | 403 |
+
+Sa clé est stockée, chiffrée, dans chaque base Metabase créée par le service. Pour la changer : générer la nouvelle
+clé dans Grist, mettre à jour le Secret, redémarrer le service ; il réécrit la clé dans toutes les bases qu'il gère.
+
+**Sans le service**, pour une base ajoutée à la main, on peut utiliser un compte de service Grist. Ils sont
+**désactivés par défaut** : il faut définir
 `GRIST_ENABLE_SERVICE_ACCOUNTS=true` sur Grist. Un utilisateur crée le compte, qui lui reste rattaché :
 
 ```bash
@@ -67,10 +98,7 @@ curl -X PATCH "$GRIST/api/docs/$DOC/access" -H "Authorization: Bearer $CLE_PROPR
 | Télécharger un document partagé en lecteur | 200, et le connecteur fonctionne (400 lignes lues dans Metabase) |
 | Télécharger un document non partagé | 403 `No view access`. Metabase refuse d'ajouter la base, avec un message clair |
 | Écrire dans un document partagé | 403 `No write access` |
-| Lister les documents | Il ne voit que ceux qu'on lui a partagés, ce qui convient au script d'auto-enregistrement |
-
-Le script `scripts/register_docs.py` avec cette clé n'enregistre donc **que** les documents explicitement partagés au
-compte de service. Le partage dans Grist devient l'interrupteur qui décide de ce qui part dans Metabase.
+| Lister les documents | Il ne voit que ceux qu'on lui a partagés |
 
 ## 4. Les règles d'accès fines de Grist
 
@@ -81,8 +109,16 @@ compte de service. Le partage dans Grist devient l'interrupteur qui décide de c
 | `/tables/Commandes/records` | 200, la table est autorisée |
 | `/tables/Clients/records` | 403 `Blocked by table read access rules` |
 
-Le connecteur ne peut donc pas faire fuiter une donnée protégée par une règle : il échoue en bloc. Pour un document
-qui en contient, trois options :
+Le connecteur ne peut donc pas faire fuiter une donnée protégée par une règle : il échoue en bloc. Vérifié aussi
+sur un document déjà publié par le service : dès qu'une règle restrictive est ajoutée, Metabase répond « Grist a
+répondu 403 » à l'actualisation suivante et la copie locale est supprimée.
+
+Pour qu'un tel document reste publié à ses propriétaires, son propriétaire ajoute dans les règles d'accès la
+permission spéciale « copier tout le document » (`*SPECIAL:FullCopies`) pour le compte lecteur
+(`user.Email == "metabase-lecteur@…"`). Testé : le téléchargement repasse à 200 et la base Metabase répond de
+nouveau. Les propriétaires voyant de toute façon tout le document, rien n'est exposé en plus.
+
+Pour montrer un tel document à d'autres que ses propriétaires, trois options :
 
 1. **Un document d'export dédié**, sans règle restrictive, qui ne contient que ce que Metabase doit voir. C'est le plus
    simple.
@@ -99,19 +135,17 @@ une règle sert à protéger une donnée, il faut cacher aussi les colonnes qui 
 
 ## 5. En résumé pour OpenShift
 
-1. Activer `GRIST_ENABLE_SERVICE_ACCOUNTS=true` sur Grist. Créer un compte de service `metabase-reader` avec une
-   expiration, et le partager en lecteur sur les documents à publier.
-2. Stocker sa clé dans un Secret, alimenté par Vault et External Secrets Operator si l'entreprise en dispose.
-   Définir `MB_ENCRYPTION_SECRET_KEY` sur Metabase.
-3. Appliquer les NetworkPolicy de `openshift/metabase-grist.yaml`. Ne jamais ouvrir la base PostgreSQL de Grist à
-   autre chose que Grist.
-4. Dans Metabase :
-   - SSO (OIDC/SAML/LDAP) et groupes ;
-   - groupe « Tous les utilisateurs » bloqué par défaut ;
-   - accès par base (par document) aux groupes concernés ;
-   - SQL natif réservé à quelques personnes.
-5. Une rotation de la clé par an au plus, à l'expiration du compte de service. Le CronJob d'auto-enregistrement
-   utilise une clé API Metabase dédiée, dans son propre Secret.
+1. Créer dans Grist le compte `metabase-lecteur` et l'ajouter à l'espace d'équipe avec le rôle Lecteur.
+2. Créer le rôle PostgreSQL `grist_metabase_ro` (`sync/grist-db-role.sql`) sur la base de Grist.
+3. Créer dans Metabase une clé API du groupe Administrateurs, réservée au service de publication.
+4. Ranger ces trois secrets dans le Secret `metabase-grist`, alimenté par Vault et External Secrets Operator si
+   l'entreprise en dispose. Définir `MB_ENCRYPTION_SECRET_KEY` sur Metabase.
+5. Appliquer les NetworkPolicy de `openshift/metabase-grist.yaml` : la base PostgreSQL de Grist n'accepte que Grist
+   et le service de publication ; le service n'accepte aucune connexion entrante.
+6. Dans Metabase : connexion LDAP, comptes administrateurs peu nombreux, partage public et intégration désactivés.
+   Les droits par document sont posés par le service, pas à la main.
+7. Le service de publication est le composant le plus sensible : il détient une clé d'administration Metabase. Son
+   image, son Secret et son namespace se protègent comme ceux de Metabase lui-même.
 
 ## 6. Un utilisateur qui ne voit qu'une partie d'un document (Metabase open source, testé)
 
@@ -140,15 +174,10 @@ Grist : règles d'accès  ──►  1 identité Grist par public  ──►  1 
         (lignes, colonnes)    (compte de service conseillé)     (mode « règles Grist »)                    (droits sur cette base seule)
 ```
 
-`scripts/register_docs.py` industrialise ce modèle. Il se lance une fois par public :
-
-```bash
-RESPECT_ACCESS_RULES=true AUDIENCE=Bretagne METABASE_GROUP="Agents Bretagne" GRIST_API_KEY=<clé du public> \
-  python3 scripts/register_docs.py
-```
-
-Il crée `Espace / Document — Bretagne`, la ferme à tous les groupes et l'ouvre en éditeur graphique au groupe
-« Agents Bretagne ».
+Ce modèle « par public » n'est pas automatisé : le service de publication ne publie un document qu'à ses
+propriétaires. Pour un public partiel, un administrateur Metabase ajoute la base à la main (mode « règles Grist »,
+clé du public), la ferme à tous les groupes et l'ouvre en éditeur graphique au groupe du public. Le service ne
+touche pas aux bases qu'il n'a pas créées, mais il les ferme aux groupes qu'il gère.
 
 ### Quelle identité Grist derrière chaque base ?
 
@@ -174,8 +203,9 @@ Il crée `Espace / Document — Bretagne`, la ferme à tous les groupes et l'ouv
 
 ### Les pièges de Metabase open source (tous constatés dans le test)
 
-1. **Une nouvelle base est ouverte à « Tous les utilisateurs »**, SQL natif compris. `register_docs.py` la ferme
-   aussitôt. Une base ajoutée à la main doit être fermée à la main.
+1. **Une nouvelle base est ouverte à « Tous les utilisateurs »**, SQL natif compris. Le service de publication
+   crée ses bases « en attente » (vides) et ne les libère qu'une fois fermées. Une base ajoutée à la main doit être
+   fermée à la main.
 2. **Un nouveau groupe reçoit l'accès complet à toutes les bases.** Les droits s'additionnent entre groupes, et le
    plus large l'emporte. Il faut fermer chaque nouveau groupe.
 3. **Le réglage « Bloqué » est payant** (réponse 402 en open source). Conséquence : une question de l'**éditeur
@@ -183,9 +213,15 @@ Il crée `Espace / Document — Bretagne`, la ferme à tous les groupes et l'ouv
    données**, alors qu'il n'a aucun droit de requête sur cette base. **Fuite constatée.** Les questions en SQL natif,
    elles, restent protégées, car il faut le droit SQL sur la base pour les voir.
 
+   Retrouvé pendant les essais du service : une question enregistrée par un propriétaire dans « Nos analyses »
+   montrait ses lignes à deux utilisateurs sans aucun droit sur le document. Le service retire désormais au groupe
+   « Tous les utilisateurs » l'accès aux collections partagées (`SHARED_COLLECTIONS=closed`), ce qui a fermé la
+   fuite (403 vérifié). Chacun garde sa collection personnelle ; un administrateur ouvre des collections à des
+   groupes précis s'il veut du partage.
+
    Parades en open source :
    - une collection par public ;
-   - retirer « Nos analyses » au groupe « Tous les utilisateurs » ;
+   - retirer « Nos analyses » au groupe « Tous les utilisateurs » (fait par le service) ;
    - une règle d'équipe : on ne range dans la collection d'un public que des questions bâties sur *sa* base ;
    - des comptes administrateurs peu nombreux.
 

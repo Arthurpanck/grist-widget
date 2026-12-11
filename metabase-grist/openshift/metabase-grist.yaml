@@ -1,17 +1,26 @@
-# Metabase with the Grist driver, next to an existing Grist, on OpenShift.
+# Metabase with the Grist driver and the sync service, next to an existing Grist, on OpenShift.
 #
 # Prerequisites (same namespace):
-#   - a Grist Service reachable at http://grist:8484 (adapt GRIST_URL below)
+#   - Grist as ONE team site (GRIST_SINGLE_ORG), its home database on PostgreSQL, reachable at http://grist:8484
+#     (adapt GRIST_URL and GRIST_ORG below)
 #   - a PostgreSQL database for Metabase's own data (adapt MB_DB_* below)
 #   - the driver jar as a ConfigMap:
 #       oc create configmap metabase-grist-driver --from-file=plugins/grist.metabase-driver.jar
+#   - the image of the sync service, built in the cluster from the sync/ folder:
+#       oc new-build --name grist-metabase-sync --binary --strategy docker \
+#         --build-arg PYTHON_IMAGE=registry.access.redhat.com/ubi9/python-312
+#       oc start-build grist-metabase-sync --from-dir=sync --follow
+#   - in Grist: a "reader" account, added to the team site with the role Viewer, and its API key (profile page)
+#   - in Grist's PostgreSQL: the read-only role of sync/grist-db-role.sql
+#       psql ... -v role_password="'...'" -f sync/grist-db-role.sql
+#   - in Metabase: an API key of the Administrators group (Admin > Authentication > API keys)
 #   - the secrets:
 #       oc create secret generic metabase-grist \
 #         --from-literal=mb-db-pass=... \
 #         --from-literal=mb-encryption-secret-key="$(openssl rand -base64 32)" \
-#         --from-literal=grist-api-key=...        # key of a Grist service account (GRIST_ENABLE_SERVICE_ACCOUNTS=true on
-#                                                 # Grist), shared as viewer on the documents to publish; see SECURITE.md
-#         --from-literal=metabase-api-key=...     # Metabase API key (Admin > Authentication > API keys), group Admin
+#         --from-literal=grist-reader-api-key=... \
+#         --from-literal=grist-db-dsn='postgresql://grist_metabase_ro:...@grist-db:5432/grist' \
+#         --from-literal=metabase-api-key=...
 #
 # Nothing here needs a custom SCC: every container runs under the namespace's random UID,
 # and no volume is shared with Grist (the driver downloads snapshots through Grist's API).
@@ -63,6 +72,9 @@ spec:
             # Only the snapshot cache may be opened as a SQLite file; nothing may be written.
             - {name: MB_READABLE_PATHS, value: /grist-cache}
             - {name: MB_WRITABLE_PATHS, value: NONE}
+            # Grist DateTime columns are shown in this time zone.
+            - {name: TZ, value: Europe/Paris}
+            - {name: MB_LOAD_SAMPLE_CONTENT, value: "false"}
             - {name: JAVA_OPTS, value: "-XX:MaxRAMPercentage=75"}
           volumeMounts:
             - {name: plugins, mountPath: /plugins}
@@ -83,7 +95,8 @@ spec:
           configMap: {name: metabase-grist-driver}
         - name: plugins
           emptyDir: {}
-        # Snapshots of Grist documents: a cache, rebuilt after a restart. Size it for the documents you register.
+        # Snapshots of Grist documents: a cache, rebuilt after a restart, purged of what was not read for 24 h.
+        # Size it for the documents queried in a day.
         - name: grist-cache
           emptyDir: {sizeLimit: 5Gi}
 ---
@@ -105,52 +118,62 @@ spec:
   port: {targetPort: http}
   tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
 ---
-# Registers every Grist document the service account can read as a Metabase database, and applies the Grist labels.
-#   oc create configmap grist-register-docs --from-file=scripts/register_docs.py
-apiVersion: batch/v1
-kind: CronJob
+# Publishes each document of the Grist team site to Metabase, for its Grist owners only (see sync/).
+# One replica: two would do the same work twice. It keeps no state and can be restarted at any time.
+apiVersion: apps/v1
+kind: Deployment
 metadata:
-  name: grist-register-docs
+  name: grist-metabase-sync
+  labels: {app: grist-metabase-sync}
 spec:
-  schedule: "*/15 * * * *"
-  concurrencyPolicy: Forbid
-  jobTemplate:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: grist-metabase-sync}
+  template:
+    metadata:
+      labels: {app: grist-metabase-sync}
     spec:
-      backoffLimit: 1
-      template:
-        metadata:
-          labels: {app: grist-register-docs}
-        spec:
-          restartPolicy: Never
-          containers:
-            - name: register
-              image: registry.access.redhat.com/ubi9/python-312
-              command: ["python3", "/scripts/register_docs.py"]
-              env:
-                - {name: GRIST_URL, value: "http://grist:8484"}
-                - {name: METABASE_URL, value: "http://metabase:3000"}
-                - {name: REFRESH_SECONDS, value: "300"}
-                # Per-audience variant (one CronJob per audience, each with its own service account key):
-                # - {name: RESPECT_ACCESS_RULES, value: "true"}   # snapshot = what this account sees in Grist
-                # - {name: AUDIENCE, value: "Bretagne"}           # database names "<doc> — Bretagne"
-                # - {name: METABASE_GROUP, value: "Agents Bretagne"}
-                - name: GRIST_API_KEY
-                  valueFrom: {secretKeyRef: {name: metabase-grist, key: grist-api-key}}
-                - name: METABASE_API_KEY
-                  valueFrom: {secretKeyRef: {name: metabase-grist, key: metabase-api-key}}
-              volumeMounts:
-                - {name: scripts, mountPath: /scripts}
-              securityContext:
-                allowPrivilegeEscalation: false
-                runAsNonRoot: true
-                capabilities: {drop: [ALL]}
-                seccompProfile: {type: RuntimeDefault}
-          volumes:
-            - name: scripts
-              configMap: {name: grist-register-docs}
+      containers:
+        - name: sync
+          # the ImageStream built by `oc new-build` above (adapt the namespace)
+          image: image-registry.openshift-image-registry.svc:5000/CHANGE-ME-NAMESPACE/grist-metabase-sync:latest
+          ports:
+            - {containerPort: 8080, name: health}
+          env:
+            - {name: GRIST_URL, value: "http://grist:8484"}
+            - {name: GRIST_ORG, value: "equipe"}
+            - {name: METABASE_URL, value: "http://metabase:3000"}
+            - {name: SYNC_INTERVAL_SECONDS, value: "60"}
+            - {name: REFRESH_SECONDS, value: "300"}
+            # "effective": direct owners and team/workspace owners; "direct": owners named on the document only
+            - {name: OWNERS, value: "effective"}
+            - name: GRIST_API_KEY
+              valueFrom: {secretKeyRef: {name: metabase-grist, key: grist-reader-api-key}}
+            - name: GRIST_DB_DSN
+              valueFrom: {secretKeyRef: {name: metabase-grist, key: grist-db-dsn}}
+            - name: METABASE_API_KEY
+              valueFrom: {secretKeyRef: {name: metabase-grist, key: metabase-api-key}}
+          readinessProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 30
+          livenessProbe:
+            httpGet: {path: /healthz, port: health}
+            initialDelaySeconds: 60
+            periodSeconds: 60
+            failureThreshold: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
 ---
 # Network isolation (adapt the pod labels to your Grist and database deployments).
-# Grist: reachable only from the OpenShift router (users) and from Metabase and the registration CronJob.
+# Grist: reachable only from the OpenShift router (users), from Metabase and from the sync service.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -166,12 +189,12 @@ spec:
         - podSelector:
             matchLabels: {app: metabase}
         - podSelector:
-            matchLabels: {app: grist-register-docs}
+            matchLabels: {app: grist-metabase-sync}
       ports:
         - {port: 8484, protocol: TCP}
 ---
-# Grist's own PostgreSQL (home database): only Grist. It holds every user's API key in clear text,
-# so no BI tool or other workload may reach it.
+# Grist's own PostgreSQL (home database): Grist, and the sync service with its read-only role limited to five
+# tables. This database holds every user's API key in clear text: Metabase itself must never reach it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -184,10 +207,12 @@ spec:
     - from:
         - podSelector:
             matchLabels: {app: grist}
+        - podSelector:
+            matchLabels: {app: grist-metabase-sync}
       ports:
         - {port: 5432, protocol: TCP}
 ---
-# Metabase: only the router (users) and the registration CronJob.
+# Metabase: only the router (users) and the sync service.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -201,7 +226,7 @@ spec:
         - namespaceSelector:
             matchLabels: {network.openshift.io/policy-group: ingress}
         - podSelector:
-            matchLabels: {app: grist-register-docs}
+            matchLabels: {app: grist-metabase-sync}
       ports:
         - {port: 3000, protocol: TCP}
 ---
@@ -220,3 +245,14 @@ spec:
             matchLabels: {app: metabase}
       ports:
         - {port: 5432, protocol: TCP}
+---
+# The sync service accepts no connection from other pods (its health endpoint is probed by the node).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: grist-metabase-sync-ingress
+spec:
+  podSelector:
+    matchLabels: {app: grist-metabase-sync}
+  policyTypes: [Ingress]
+  ingress: []

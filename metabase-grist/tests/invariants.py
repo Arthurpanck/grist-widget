@@ -47,6 +47,8 @@ def reader_docs():
 
 def owned_docs(user):
     status, workspaces = lab.grist(user, "GET", "/api/orgs/current/workspaces")
+    if status in (403, 404):
+        return set()  # not a member of the team site (any more): owns nothing in it
     if status != 200:
         raise RuntimeError(f"{user} listing: {status} {workspaces}")
     return {d["id"] for ws in workspaces if not ws.get("removedAt") for d in ws.get("docs", [])
@@ -107,6 +109,14 @@ def check():
                               f"group {g['name']!r} has create-queries={perms.get('create-queries')} "
                               f"on {entry['name']!r}"))
 
+    # saved questions are readable by whoever can read their collection: "All Users" must have no shared collection
+    _, cgraph = lab.mb_admin("GET", "/api/collection/graph")
+    for g in groups:
+        if g.get("magic_group_type") == "all-internal-users":
+            for cid, level in cgraph["groups"].get(str(g["id"]), {}).items():
+                if level != "none":
+                    found.append(("hard", ("collection", cid), f"collection {cid} is open ({level}) to All Users"))
+
     for user in users:
         status, visible = lab.mb(user, "GET", "/api/database")
         visible_ids = {d["id"] for d in visible["data"]} if status == 200 else set()
@@ -143,6 +153,12 @@ def main(argv):
     wait, loop, grace = opt("--wait", 0), opt("--loop", 0), opt("--grace", 60)
     if loop:
         # A violation is "persistent" when the same one is seen without interruption for more than --grace seconds.
+        import signal
+
+        def stop(*_):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
         first_seen, longest, hard, persistent, rounds = {}, {}, [], {}, 0
         try:
             while True:

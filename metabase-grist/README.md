@@ -1,7 +1,8 @@
-# Grist → Metabase : connecteur et bilan d'intégration
+# Grist → Metabase : connecteur, publication automatique et bilan d'intégration
 
-Ce dossier contient un pilote Metabase pour **Grist**, une stack `docker compose` de démonstration, des manifestes
-OpenShift et le bilan des tests (Grist `latest` et Metabase v0.65.7.3, novembre 2026).
+Ce dossier contient un pilote Metabase pour **Grist**, un service qui publie automatiquement les documents d'un
+espace d'équipe Grist dans Metabase pour leurs seuls propriétaires, une pile `docker compose` de démonstration, des
+manifestes OpenShift et le bilan des tests (Grist `latest` et Metabase v0.65.7.3, décembre 2026).
 
 ![Tableau de bord Metabase alimenté par un document Grist](docs/dashboard.png)
 
@@ -11,8 +12,9 @@ OpenShift et le bilan des tests (Grist `latest` et Metabase v0.65.7.3, novembre 
 |---|---|
 | Existe-t-il un connecteur open source Grist ↔ Metabase ? | **Non.** Rien sur GitHub. Le forum Grist conseille de pointer le pilote SQLite de Metabase sur le fichier `.grist`. |
 | Est-ce que le pilote SQLite natif de Metabase marche sur un `.grist` ? | **Ça se connecte en 5 minutes, mais ce n'est pas exploitable en prod** (voir plus bas). |
-| Faut-il beaucoup de code pour bien le faire ? | **Non** : environ 320 lignes de Clojure, sans aucune chaîne de build (le `.jar` n'est qu'un zip du source), plus un script Python optionnel d'auto-enregistrement. |
-| Difficulté en prod sur OpenShift | **Moyenne** : rien de bloquant, mais un pilote communautaire à maintenir au rythme de Metabase, et un modèle de droits à repenser. |
+| Faut-il beaucoup de code pour bien le faire ? | **Non** : environ 450 lignes de Clojure pour le pilote, sans aucune chaîne de build (le `.jar` n'est qu'un zip du source), et environ 450 lignes de Python pour le service de publication. |
+| Un utilisateur non admin peut-il exploiter ses documents Grist dans Metabase ? | **Oui, sans rien faire** : le service publie chaque document de l'espace d'équipe pour ses propriétaires Grist (§3). Metabase open source ne permet pas à un non-admin d'ajouter lui-même une source. |
+| Difficulté en prod sur OpenShift | **Moyenne** : rien de bloquant, mais un pilote communautaire à maintenir au rythme de Metabase et un petit service de plus à exploiter. |
 
 ## 1. La voie native (pilote SQLite intégré à Metabase)
 
@@ -35,20 +37,20 @@ Il s'agit d'un pilote Metabase qui hérite du pilote SQLite intégré (`driver/s
 
 - **Il ne lit jamais le document vivant.** Il travaille sur un instantané local, rafraîchi au plus toutes les
   `refresh-seconds` secondes, obtenu de l'une de deux façons :
-  - **Mode API** (recommandé) : `GET /api/docs/:docId/download?nohistory=true` avec la clé API d'un compte de
-    service. Il n'y a aucun volume partagé, cela fonctionne avec le stockage S3 de Grist et cela traverse le réseau
+  - **Mode API** (par défaut) : `GET /api/docs/:docId/download?nohistory=true` avec la clé API d'un compte
+    lecteur. Il n'y a aucun volume partagé, cela fonctionne avec le stockage S3 de Grist et cela traverse le réseau
     du cluster.
   - **Mode « règles Grist »** (case *Appliquer les règles d'accès Grist de ce compte*) : la copie est reconstruite
     depuis l'API `/records`, que Grist filtre avec les règles du compte de la clé (lignes, colonnes, tables). La
     base Metabase ne contient alors que ce que ce compte voit dans Grist (voir [SECURITE.md](SECURITE.md) §6).
-  - **Mode fichier** : copie du `.grist` monté par la sauvegarde en ligne de SQLite, qui reste cohérente et ne
-    verrouille la source que quelques millisecondes.
+- Les instantanés non relus depuis 24 h (`MB_GRIST_CACHE_MAX_AGE_HOURS`) sont supprimés du cache.
 - Chaque requête ouvre sa propre connexion SQLite sur l'instantané courant, ce qui rend visible tout de suite un
   instantané qui vient d'être rafraîchi.
 - **La synchronisation lit les métadonnées Grist** (`_grist_Tables`, `_grist_Tables_column`) :
   - les tables internes et les colonnes techniques (`manualSort`, `gristHelper_*`) sont masquées ;
   - `Date` et `DateTime` deviennent des dates (coercion `UNIXSeconds->DateTime`), ce qui permet de regrouper par
-    jour, mois ou trimestre et de filtrer par période ;
+    jour, mois ou trimestre et de filtrer par période. Les `DateTime` sont affichées dans le fuseau du conteneur
+    Metabase (variable `TZ`, par exemple `Europe/Paris`) ;
   - `Ref:Table` devient une clé étrangère vers `Table.id`, d'où des jointures implicites (« Client → Segment ») ;
   - `Choice` devient une catégorie, et `ChoiceList`, `RefList` et `Attachments` du JSON ;
   - le libellé et la formule de chaque colonne vont dans sa description (« Montant HT — Formule : $Quantite * … »).
@@ -56,9 +58,8 @@ Il s'agit d'un pilote Metabase qui hérite du pilote SQLite intégré (`driver/s
 - Les protections du pilote SQLite sont conservées : lecture seule, `ATTACH` interdit, extensions interdites,
   `MB_READABLE_PATHS`.
 
-`scripts/register_docs.py` enregistre tous les documents visibles par le compte de service, à raison d'une base
-Metabase par document. Il est idempotent (testé avec une clé API Metabase et avec identifiant et mot de passe) et peut tourner en CronJob. Il applique aussi les libellés Grist comme noms
-d'affichage Metabase (« Date de commande » plutôt que « Date Commande »).
+Un administrateur Metabase peut toujours ajouter un document à la main (*Ajouter une base de données* → **Grist**),
+mais l'usage normal passe par le service de publication du §3.
 
 ![Formulaire de connexion](docs/connexion.png)
 
@@ -74,121 +75,221 @@ d'affichage Metabase (« Date de commande » plutôt que « Date Commande »).
 - Fraîcheur : une modification dans Grist est visible dans Metabase après `refresh-seconds`.
 - Une requête Metabase de 6 s n'empêche plus les écritures Grist (aucun `SQLITE_BUSY`).
 - Les ajouts de colonnes remontent à la synchronisation suivante.
-- Les deux modes fonctionnent : API et fichier.
+- Une `DateTime` de 20:00 à Paris s'affiche 20:00 (et non 19:00 UTC) ; les colonnes `Date` ne sont pas décalées.
 - Contraintes OpenShift simulées (UID aléatoire, GID 0, capacités supprimées, `no-new-privileges`) : Grist et
   Metabase plus le pilote fonctionnent de bout en bout en mode API.
 
-## 3. Lancer la démo
+## 3. Publication automatique : `grist-metabase-sync`
+
+Dans Metabase open source, seul un administrateur peut ajouter une source de données, et les droits se règlent par
+groupe. Le service `sync/grist_metabase_sync.py` fait ces deux gestes à la place des utilisateurs.
+
+**Ce que voit l'utilisateur.** Rien à faire : il crée ou possède un document dans l'espace d'équipe Grist, il ouvre
+Metabase, et le document figure dans *Bases de données* sous le nom « Dossier / Document ». Lui seul (avec les
+autres propriétaires du document) le voit. S'il rend le document privé dans Grist, il disparaît de Metabase.
+
+**Ce que fait le service**, à chaque passage (toutes les `SYNC_INTERVAL_SECONDS`, 60 s par défaut) :
+
+1. Il liste les documents de l'espace d'équipe lisibles par un compte Grist **lecteur de l'équipe** (API REST).
+2. Il lit qui en est propriétaire dans la base PostgreSQL de Grist, avec un rôle en lecture seule limité à cinq
+   tables (`sync/grist-db-role.sql`), sans accès aux clés API ni aux noms de documents. Grist range l'héritage
+   équipe → dossier → document sous forme de groupes emboîtés : la requête suit cette chaîne.
+3. Il aligne Metabase : une base (pilote `grist`) et un groupe par document ; la base est fermée à tous les autres
+   groupes ; les membres du groupe sont les utilisateurs Metabase dont l'e-mail est celui d'un propriétaire.
+
+Le service ne garde aucun état : il compare Grist et Metabase et applique l'écart. On peut l'arrêter, le relancer
+ou le lancer deux fois sans dommage.
+
+| Garantie | Comment |
+|---|---|
+| Un droit retiré dans Grist est retiré dans Metabase au passage suivant | Les retraits sont appliqués avant les ajouts |
+| Une base neuve n'est jamais lisible par tous | Metabase ouvre toute nouvelle base au groupe « Tous les utilisateurs ». Le service la crée « en attente » (le pilote sert alors un document vide), la ferme, **relit** les permissions, puis seulement la libère |
+| Une question enregistrée ne publie pas le document | Metabase montre une question à quiconque lit sa collection, quels que soient ses droits sur la base. Le service retire au groupe « Tous les utilisateurs » l'accès aux collections partagées (`SHARED_COLLECTIONS=closed`) ; chacun garde sa collection personnelle |
+| Une panne ne donne aucun droit | Si Grist, sa base ou Metabase ne répondent pas, le passage s'arrête sans rien modifier |
+| Un document devenu illisible n'est pas supprimé tout de suite | Son groupe est vidé et la base renommée « [inaccessible depuis …] » ; elle est supprimée après `ORPHAN_DELETE_AFTER_DAYS` (30) jours, car supprimer une base supprime les questions construites dessus |
+| Pas de SQL libre par défaut | Générateur de requêtes seulement ; `ALLOW_NATIVE_SQL=true` l'ouvre aux propriétaires sur leurs documents |
+
+Autres comportements :
+
+- une base n'est créée que lorsqu'un propriétaire du document a un compte Metabase (première connexion faite) ;
+- le nom de la base suit le nom du document et du dossier ;
+- les libellés de colonnes Grist (« Date de commande ») deviennent les noms d'affichage Metabase ;
+- Metabase relit la structure de chaque base une fois par nuit ; quand un document est modifié, le service demande
+  une relecture, au plus une par document toutes les `SCHEMA_SYNC_MIN_SECONDS` (300) ;
+- `OWNERS=direct` limite la publication aux propriétaires nommés sur le document, sans les propriétaires de
+  l'équipe ou du dossier ;
+- `/healthz` et `/status` exposent l'état du dernier passage.
+
+**Qui lit quoi, au final.** Les propriétaires Grist d'un document, et les **administrateurs Metabase**, qui voient
+toutes les bases : ils doivent être aussi peu nombreux et aussi dignes de confiance que les propriétaires de
+l'équipe Grist.
+
+## 4. Lancer la démo
 
 ```bash
-./driver/build.sh                 # produit plugins/grist.metabase-driver.jar
+./driver/build.sh
 ```
 
 ```bash
-docker compose up -d              # Grist :8484, Metabase :3000 (+ Postgres pour Metabase)
+docker compose up -d
 ```
-
-Si Docker Hub vous limite (erreur 429), passez par un miroir :
-`GRIST_IMAGE=mirror.gcr.io/gristlabs/grist:latest METABASE_IMAGE=mirror.gcr.io/metabase/metabase:v0.65.7.3 POSTGRES_IMAGE=mirror.gcr.io/library/postgres:16-alpine docker compose up -d`.
-
-Créez ensuite une clé API Grist (Profil → API), puis, dans Metabase, *Ajouter une base de données* → **Grist** avec
-l'URL `http://grist:8484`, l'identifiant du document et la clé. Pour générer un document de démo :
 
 ```bash
-GRIST_URL=http://localhost:8484 GRIST_API_KEY=... python3 scripts/seed_demo.py
+python3 scripts/bootstrap_demo.py
 ```
 
-## 4. OpenShift
+```bash
+docker compose --profile sync up -d sync
+```
 
-`openshift/metabase-grist.yaml` contient le Deployment Metabase avec le pilote, le Service, la Route et le CronJob
-d'auto-enregistrement. Rien ne demande de SCC particulier :
+Dans l'ordre : le pilote (`plugins/grist.metabase-driver.jar`), puis Grist (:8484) et Metabase (:3000) avec leurs
+bases PostgreSQL, puis les comptes et secrets (compte lecteur Grist, rôle PostgreSQL en lecture seule, admin et clé
+API Metabase, écrits dans `.env`), enfin le service.
+
+Si Docker Hub vous limite (erreur 429), préfixez les commandes `docker compose` par
+`GRIST_IMAGE=mirror.gcr.io/gristlabs/grist:latest METABASE_IMAGE=mirror.gcr.io/metabase/metabase:v0.65.7.3 POSTGRES_IMAGE=mirror.gcr.io/library/postgres:16-alpine`.
+
+La pile de démo active `GRIST_TEST_LOGIN`, qui permet de se connecter à Grist sous n'importe quel nom : à ne jamais
+reprendre en production. `tests/lab.py` s'en sert pour créer des utilisateurs d'essai dans les deux applications
+(voir [tests/README.md](tests/README.md)) :
+
+```bash
+python3 tests/lab.py adduser alice editors
+```
+
+```bash
+python3 tests/lab.py seed alice "Ventes 2026"
+```
+
+Connectez-vous ensuite à Metabase (`alice@example.com` / `Lab-alice-2026!`) : la base « Home / Ventes 2026 »
+apparaît en moins d'une minute.
+
+## 5. OpenShift
+
+`openshift/metabase-grist.yaml` contient le Deployment Metabase avec le pilote, son Service et sa Route, le
+Deployment du service de publication et les NetworkPolicy. Rien ne demande de SCC particulier :
 
 - le pilote est livré par une ConfigMap (`oc create configmap metabase-grist-driver --from-file=plugins/grist.metabase-driver.jar`)
   et copié par un initContainer dans un `emptyDir`, car Metabase exige un dossier de plugins accessible en écriture ;
 - les instantanés vont dans un `emptyDir` (`/grist-cache`) ; c'est un cache reconstruit après chaque redémarrage ;
 - Grist est joint par son Service (`http://grist:8484`), sans volume partagé ;
+- le service de publication tourne en un seul exemplaire, sans disque, système de fichiers en lecture seule ; son
+  image se construit dans le cluster à partir du dossier `sync/` (commandes en tête du manifeste) ;
 - la version de Metabase est épinglée (`v0.65.7.3`).
 
-## 5. Sécurité
+Préparation, une fois : créer dans Grist le compte lecteur et l'ajouter à l'équipe avec le rôle Lecteur ; créer le
+rôle PostgreSQL (`sync/grist-db-role.sql`) ; créer une clé API Metabase du groupe Administrateurs ; ranger ces trois
+secrets dans le Secret `metabase-grist`.
 
-Voir **[SECURITE.md](SECURITE.md)** : compte de service Grist en lecture seule (testé), pourquoi ne jamais brancher
-Metabase sur la base PostgreSQL de Grist (aucune donnée métier, mais toutes les clés API en clair), comportement face
-aux règles d'accès fines, secrets, NetworkPolicy et droits Metabase.
+## 6. Essais du service
 
-## 6. Avis sur l'intégration en production
+Banc local : Grist (espace d'équipe, base PostgreSQL), Metabase v0.65.7.3, le service en conteneur avec un passage
+toutes les 15 s, une dizaine d'utilisateurs d'essai de rôles variés. `tests/README.md` décrit les outils.
 
-**Faisable, effort modéré.** Comptez 1 à 2 jours pour un ops OpenShift, plus la mise au point des droits. Les points
-à arbitrer :
+**Vérificateur d'invariants** (`tests/invariants.py`). Il demande à Grist, utilisateur par utilisateur, de quels
+documents chacun est propriétaire, puis vérifie dans Metabase, avec la session de chacun, qu'il voit exactement
+ceux-là. Il a tourné en continu pendant les essais ci-dessous : une quarantaine de tours, **aucun accès indu**.
+Seul écart durable relevé : un document auquel sa propriétaire a ajouté une règle d'accès reste listé chez elle,
+mais ses requêtes échouent (voir plus bas).
 
-1. **Maintenance du pilote (risque principal, mais modéré).** Il s'appuie sur l'API interne des pilotes Metabase.
-   D'après le [journal des changements](https://github.com/metabase/metabase/blob/master/docs/developers-guide/driver-changelog.md)
-   entre les versions 0.50 et 0.65 (environ deux ans) :
-   - une dizaine de versions touchent une fonction que le pilote utilise, presque toujours par un ajout compatible ;
-   - une seule était cassante : la 0.63, qui a supprimé `describe-table-fks`, que le pilote n'utilise déjà plus.
+**Agents testeurs.** Six agents (modèles Haiku) ont joué chacun un rôle, en parallèle, sans connaître le code :
 
-   Il faut épingler la version de Metabase et passer `smoke_test.py` avant chaque montée de version. Les
-   pilotes communautaires ne sont pas acceptés sur Metabase Cloud, mais c'est sans objet en auto-hébergé.
-2. **Droits d'accès.** Le compte de service (fonction de Grist, à activer) doit pouvoir lire *tout* le document : Grist n'autorise `/download`
-   qu'aux propriétaires ou aux comptes qui peuvent tout lire. Les règles d'accès fines de Grist (lignes ou colonnes)
-   **ne sont pas reproduites** dans Metabase, ce sont les permissions Metabase qui prennent le relais :
-   - par base, donc par document : OK en édition open source ;
-   - par ligne (« sandboxing ») : seulement dans Metabase Pro/Enterprise.
-
-   Réservez le SQL natif aux analystes de confiance : il voit tout l'instantané, y compris les tables `_grist_*`
-   (règles ACL, pièces jointes…).
-3. **Fraîcheur et charge.** Chaque instantané expiré est retéléchargé en entier, à la demande, par chaque pod
-   Metabase. Ce n'est pas ce que fait le pilote SQLite natif, qui lit le fichier en place, mais c'est le prix pour ne
-   pas bloquer Grist et se passer d'un volume partagé. Mesures sur 50 400 commandes :
-   - le document sans historique pèse 3,4 Mo et se télécharge en 0,2 s (9,1 Mo avec l'historique) ;
-   - en mode « règles Grist », la copie se reconstruit en environ 1 s. Pour de gros documents, augmentez
-   `refresh-seconds` (300 s par défaut dans le CronJob). Au-delà de quelques centaines de Mo, préférez une réplication
-   vers PostgreSQL.
-4. **Une base Metabase par document.** Le script d'auto-enregistrement règle ce point, mais les tableaux de bord
-   multi-documents passent par des questions séparées.
-5. **Particularités Grist à connaître :**
-   - une référence vide vaut `0` et non `NULL` ;
-   - les listes de choix sont du JSON ;
-   - en SQL natif, les colonnes `DateTime` restent en secondes : utilisez `datetime(col, 'unixepoch')` ;
-   - les noms de tables sont les identifiants Grist, pas les titres de page.
-6. **Côté Grist sur OpenShift, indépendamment du connecteur.** Sous UID aléatoire, Grist exécute les formules **sans
-   sandbox** (`flavor=unsandboxed`) : un éditeur peut faire tourner du Python dans le pod. gVisor demande plus de
-   droits que le SCC `restricted`, et le sandbox Pyodide n'a pas démarré dans mon test (cache Deno). C'est à traiter
-   avec l'équipe plateforme.
-
-**Non testé ici :**
-- un vrai cluster OpenShift (seulement une simulation de ses contraintes avec Docker) ;
-- le stockage S3 de Grist (le mode API passe par Grist, il devrait donc en être indépendant) ;
-- l'authentification OIDC ;
-- plusieurs réplicas Metabase ;
-- des documents volumineux ;
-- la validation des manifestes contre les schémas Kubernetes/OpenShift (seule leur syntaxe YAML a été vérifiée).
-
-**Alternative sans code Metabase :** répliquer périodiquement les tables Grist vers PostgreSQL (script, n8n…) et
-brancher Metabase sur PostgreSQL. C'est plus robuste pour de gros volumes, mais c'est un pipeline de plus à
-exploiter et la fraîcheur est moindre.
-
-## 7. Relecture : défauts connus avant une mise en production
-
-Relecture complète du pilote et des scripts, chaque point vérifié par un test. **État : prototype validé, pas encore
-prêt pour la production.**
-
-| Défaut constaté | Gravité | Correction |
+| Rôle | Ce qu'il a fait | Résultat |
 |---|---|---|
-| **Le mode fichier contourne `MB_READABLE_PATHS`.** Le pilote SQLite natif refuse `/plugins/sample-database.sqlite` (hors liste) ; le pilote grist l'accepte et le lit en SQL natif. Un admin peut donc ouvrir n'importe quel fichier SQLite du pod. | Sécurité | Appliquer le contrôle de chemin de Metabase au fichier source, ou retirer le mode fichier (le mode API suffit sur OpenShift) |
-| **Les copies ne sont jamais supprimées.** 15 fichiers sur disque pour 6 bases déclarées après les tests : base supprimée ou clé changée, la copie reste, avec ses données. Le cache `emptyDir` finit par se remplir. | Exploitation et rétention | Purger les copies non rafraîchies depuis longtemps |
-| **`register_docs.py` crée un doublon à chaque passage** pour un document dont le nom contient ` — ` (testé : 2 bases après 2 passages). En CronJob, une base de plus toutes les 15 minutes. | Bug | Reconnaître les bases par identifiant de document et public, pas par leur nom |
-| **Les heures sont en UTC.** Une `DateTime` affichée 20:00 dans Grist (Europe/Paris) sort à 18:00 dans Metabase, même avec le fuseau de rapport réglé sur Paris. Les regroupements par jour sont décalés autour de minuit. Les colonnes `Date` sont justes. | Fonctionnel | Convertir selon le fuseau de la colonne Grist |
-| Une base créée par le script reste ouverte à tous, SQL compris, **pendant quelques secondes** avant d'être fermée. | Sécurité, faible | Pas de réglage « fermé par défaut » en open source ; à accepter ou à compenser par une instance dédiée |
-| Le script ne retire jamais de Metabase un document supprimé ou départagé dans Grist (la base cesse de répondre mais reste listée). | Exploitation | Désactiver ou supprimer les bases orphelines |
-| Mode « règles Grist » : chaque table est chargée **en mémoire** (9 Mo de JSON pour 50 000 lignes). | Limite | Réserver ce mode aux documents de taille moyenne, ou paginer |
-| La copie est retéléchargée à chaque expiration même si le document n'a pas changé, et les requêtes du document attendent pendant ce temps. | Performance | Comparer d'abord la date de modification du document |
-| La clé API Grist circule en clair en HTTP entre les pods. | Sécurité | Passer par la route HTTPS de Grist ou un service mesh |
+| Attaquant (2 comptes sans droits), 1re vague | ~110 appels à l'API Metabase : listes, métadonnées, requêtes, exports, questions, droits, clés | Tous les accès directs refusés. **Une fuite trouvée** : les questions enregistrées par un propriétaire dans « Nos analyses » étaient lisibles par tous. Corrigée (voir plus bas) |
+| Constructrice | 6 documents : nom avec accents, apostrophes, `/` et émoji ; nom de 191 caractères ; 2 000 lignes ; tous les types de colonnes ; document vide | Tous publiés en 1 à 3 min ; comptes et sommes identiques à Grist ; renommage suivi. **Défaut trouvé** : une table ajoutée après coup n'apparaissait pas. Corrigé |
+| Analyste | Requêtes, questions, tableau de bord, 30 insertions et des modifications pendant les lectures, passage en privé puis retour | 23 sommes mensuelles et 5 sommes par région identiques à Grist ; données à jour après 75 s ; accès coupé en moins de 45 s au passage en privé, sans donnée périmée servie |
+| Droits d'équipe | Changements de rôle d'équipe, dossier privé, déplacement de documents entre dossiers, renommage de dossier, 8 documents créés d'un coup puis 4 supprimés | Metabase a suivi Grist à chaque étape ; aucun écart |
+| Partages | Lecteur → éditeur → propriétaire → retiré ; document privé ; corbeille, restauration, suppression ; propriétaire d'un dossier ; six bascules de droits coup sur coup | Seuls les propriétaires ont lu, à chaque étape. Un retard d'affichage signalé une fois, non reproduit (retrait mesuré : 16 s) |
+| Attaquant, 2e vague, après corrections | ~100 appels, dont les questions et tableaux de bord rangés dans la collection personnelle d'un propriétaire, la recherche, l'historique, les abonnements, l'élévation de droits | Aucune fuite. Un seul des deux comptes a tout déroulé ; j'ai rejoué les points clés avec l'autre (403 partout) |
 
-Il manque aussi, pour une vraie mise en production : un essai sur un cluster OpenShift réel, un essai de charge avec
-plusieurs utilisateurs, une intégration continue qui rejoue `smoke_test.py` et `acl_test.py`, et une personne capable
-de maintenir du Clojure. Non testés : tables de synthèse Grist, pièces jointes, listes de références, noms de
-colonnes inhabituels.
+**Ce que les essais ont cassé, et la correction :**
 
-Côté interface, le pilote n'ajoute ni bouton ni logo : « Grist » apparaît dans la liste *Type de base de données* de
-l'écran d'administration, avec l'icône générique. Il n'y a pas de sélecteur de documents : on saisit l'identifiant, ou
-`register_docs.py` déclare les documents, qui apparaissent alors chacun comme une base dans *Bases de données*.
+| Constat | Correction | Vérifié |
+|---|---|---|
+| Une question enregistrée dans une collection partagée montre ses lignes à des non-propriétaires (Metabase ne vérifie que le droit sur la collection) | Le service retire au groupe « Tous les utilisateurs » l'accès aux collections partagées | Les deux attaquants reçoivent 403 sur les questions et voient une collection racine vide |
+| Une table ou une colonne ajoutée dans Grist n'apparaît pas avant la nuit | Le service demande une relecture quand le document a changé, y compris après son propre redémarrage | Table visible en 2 à 3 min |
+| Une `DateTime` de 20:00 (Paris) s'affichait 19:00 | Conversion dans le fuseau du conteneur (`TZ`) | 20:00 affiché, regroupement par heure juste |
+| Créer une base « en attente » faisait échouer l'appel Metabase alors que la base était créée | Le pilote sert un document vide pendant l'attente | Création, fermeture, libération en un passage |
+
+**Autres vérifications faites à la main :**
+
+- Propriétaires lus dans PostgreSQL contre réponse de Grist : 12 documents, 0 écart (`tests/owners_test.py`).
+- Document rendu privé, repartagé au compte lecteur, propriétaire ajouté puis rétrogradé, renommé, mis à la
+  corbeille : chaque changement appliqué au passage suivant.
+- Règle d'accès restrictive ajoutée sur un document publié : Metabase répond « Grist a répondu 403 » à
+  l'actualisation suivante et supprime sa copie. Avec la permission « copier tout le document » donnée au compte
+  lecteur, la base répond de nouveau.
+- Utilisateur dont le compte Metabase est créé après son document : base visible 6 s plus tard.
+- Pannes : Grist arrêté, base de Grist arrêtée, Metabase arrêté. À chaque fois le passage échoue sans rien
+  modifier dans Metabase, et le service reprend seul (12 s, 18 s, 45 s après le retour).
+- Changement de la clé du compte lecteur : l'ancienne clé est refusée (401), le service s'arrête de modifier ;
+  relancé avec la nouvelle clé, il la réécrit dans les 19 bases et les lectures reprennent aussitôt.
+- Compte lecteur retiré de l'équipe par erreur : le passage échoue, aucune base n'est supprimée. **Mais Grist
+  efface alors ses invitations sur les documents privés** : une fois le compte remis, ces documents (3 dans
+  l'essai) restent marqués inaccessibles jusqu'à ce que leur propriétaire réinvite le compte.
+- Suppression des bases inaccessibles à l'échéance (`ORPHAN_DELETE_AFTER_DAYS=0`) : 6 bases et leurs groupes
+  supprimés, rien d'autre touché. Deux exemplaires du service tournaient en même temps pendant cet essai.
+- Base ajoutée à la main par un administrateur : les groupes créés par le service n'y ont aucun droit.
+- SQL natif (administrateur) sur une base publiée : `ATTACH`, extensions et écritures refusés.
+- Service lancé avec un UID arbitraire, système de fichiers en lecture seule, sans capacités : passage correct.
+- `scripts/smoke_test.py` sur la pile complète : 9 vérifications sur 9.
+
+## 7. Sécurité
+
+Voir **[SECURITE.md](SECURITE.md)** : ce que le service lit dans la base PostgreSQL de Grist et avec quel rôle,
+pourquoi Metabase lui-même ne doit jamais y accéder, le compte lecteur, le comportement face aux règles d'accès
+fines, les secrets, les NetworkPolicy et les pièges des droits Metabase.
+
+## 8. Limites connues et avis
+
+**État : le montage tient sur le banc d'essai ; il n'a pas tourné sur un vrai cluster.**
+
+Ce qu'il faut savoir avant de décider :
+
+1. **Les collections partagées de Metabase sont fermées à « Tous les utilisateurs ».** C'est le prix de la
+   garantie « seuls les propriétaires lisent ». Chacun enregistre ses questions dans sa collection personnelle ;
+   un administrateur peut ouvrir une collection à un groupe précis. **Sur un Metabase déjà utilisé, le contenu de
+   « Nos analyses » devient invisible aux non-administrateurs dès le premier passage.** `SHARED_COLLECTIONS=untouched`
+   désactive cette fermeture, et rouvre le risque.
+2. **Délai de retrait = intervalle entre deux passages** (60 s par défaut), plus la durée de vie de la copie pour
+   un document dont le compte lecteur perd l'accès. **Si le service est arrêté ou en échec, les droits Metabase
+   restent figés** : aucun n'est ajouté, mais aucun n'est retiré non plus. Surveillez `/healthz` (la sonde du
+   manifeste redémarre le pod) et alertez sur un échec qui dure.
+3. **Ne retirez pas le compte lecteur de l'équipe Grist**, même brièvement : ses invitations sur les documents
+   privés seraient perdues.
+4. **Les administrateurs Metabase voient toutes les bases.** Les propriétaires de l'équipe Grist aussi (ils sont
+   propriétaires par héritage) ; `OWNERS=direct` les exclut.
+5. **Un propriétaire peut toujours rediffuser ses données** (export, question placée dans une collection qu'un
+   administrateur a ouverte). Comme dans Grist.
+6. **Documents avec règles d'accès** : publiés seulement si le compte lecteur a la permission « copier tout le
+   document ». Les règles ne sont pas reproduites dans Metabase : les propriétaires voient tout, comme dans Grist.
+7. **Documents privés** (héritage coupé) : non publiés tant que le compte lecteur n'y est pas invité.
+8. **Une base Metabase par document.** Pas de jointure entre documents dans l'éditeur graphique.
+9. **Particularités Grist** : booléens en 1/0 ; référence vide à `0` et non `NULL` ; listes de choix en JSON ; noms
+   de tables = identifiants Grist ; en SQL natif les `DateTime` restent en secondes.
+10. **Le service dépend du schéma interne de Grist** (cinq tables de droits) et le pilote de l'API interne des
+   pilotes Metabase. Épinglez les deux versions ; rejouez `tests/owners_test.py` et `scripts/smoke_test.py` avant
+   chaque montée de version. D'après le
+   [journal des changements](https://github.com/metabase/metabase/blob/master/docs/developers-guide/driver-changelog.md),
+   une seule version de Metabase entre 0.50 et 0.65 a cassé une fonction de ce type.
+11. **Copie complète à chaque actualisation.** Un document de 50 400 lignes pèse 3,4 Mo et se télécharge en 0,2 s.
+    Au-delà de quelques centaines de Mo, préférez une réplication vers PostgreSQL.
+12. **La clé du compte lecteur circule en HTTP entre les pods.** Passez par la route HTTPS de Grist
+    (`GRIST_URL_FOR_METABASE`) ou un service mesh si la politique de l'entreprise l'exige.
+13. **Côté Grist sur OpenShift, indépendamment du connecteur** : sous UID aléatoire, Grist exécute les formules
+    sans sandbox. À traiter avec l'équipe plateforme.
+
+**Non testé :**
+
+- un vrai cluster OpenShift ; les manifestes n'ont été validés qu'en syntaxe YAML ;
+- la construction de l'image du service sur l'image de base Red Hat (testée sur l'image Python officielle) ;
+- le LDAP : le service suppose que l'e-mail est le même dans Grist et Metabase, et que la synchronisation des
+  groupes LDAP de Metabase ne touche pas aux groupes qu'il crée ;
+- le stockage S3 de Grist, plusieurs réplicas Metabase, des documents de plusieurs centaines de Mo.
+
+Le mode « règles Grist » du pilote (une base montrant seulement ce qu'un compte voit) existe toujours pour une base
+ajoutée à la main par un administrateur ; il charge chaque table en mémoire et convient aux documents moyens.
+
+Côté interface, rien n'est ajouté à Metabase : les documents apparaissent dans *Bases de données*, sous le nom
+« Dossier / Document ».

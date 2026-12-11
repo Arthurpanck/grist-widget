@@ -30,9 +30,15 @@ Environment (all required unless a default is given):
   OWNERS                     "effective" (default): direct owners and those who inherit ownership from the
                              workspace or the team; "direct": only owners named on the document itself
   ALLOW_NATIVE_SQL           "true" to let owners write SQL on their documents (default: query builder only)
+  SHARED_COLLECTIONS         "closed" (default): the "All Users" group loses access to "Our analytics" and to every
+                             other shared collection, so that a question saved by an owner on their document is
+                             not readable by everybody (Metabase shows a saved question to whoever can read its
+                             collection, whatever their rights on the database). Users keep their personal
+                             collection; an administrator opens shared collections to chosen groups.
+                             "untouched": leave collection permissions alone.
   ORPHAN_DELETE_AFTER_DAYS   delete the Metabase database of a document unreadable for this long (default 30;
                              -1: never). Deleting a database deletes the questions built on it.
-  SCHEMA_SYNC_MIN_SECONDS    at most one Metabase schema sync per edited document in this time (default 900)
+  SCHEMA_SYNC_MIN_SECONDS    at most one Metabase schema sync per edited document in this time (default 300)
   PORT                       health endpoint: /healthz, /status (default 8080; 0 to disable)
   DRY_RUN                    "true": log what would change, change nothing
 
@@ -88,6 +94,10 @@ class Config:
         def flag(name):
             return env.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
+        missing = [name for name in ("GRIST_URL", "GRIST_ORG", "GRIST_API_KEY", "GRIST_DB_DSN", "METABASE_URL",
+                                     "METABASE_API_KEY") if not env.get(name, "").strip()]
+        if missing:
+            raise SystemExit("missing settings: " + ", ".join(missing))
         self.grist_url = env["GRIST_URL"].rstrip("/")
         self.grist_url_for_metabase = env.get("GRIST_URL_FOR_METABASE", self.grist_url).rstrip("/")
         self.grist_org = env["GRIST_ORG"].strip()
@@ -101,13 +111,13 @@ class Config:
         if self.owners not in ("effective", "direct"):
             raise SystemExit("OWNERS must be 'effective' or 'direct'")
         self.native_sql = flag("ALLOW_NATIVE_SQL")
+        self.shared_collections = env.get("SHARED_COLLECTIONS", "closed").strip().lower()
+        if self.shared_collections not in ("closed", "untouched"):
+            raise SystemExit("SHARED_COLLECTIONS must be 'closed' or 'untouched'")
         self.orphan_days = int(env.get("ORPHAN_DELETE_AFTER_DAYS", "30"))
-        self.schema_sync_min = int(env.get("SCHEMA_SYNC_MIN_SECONDS", "900"))
+        self.schema_sync_min = int(env.get("SCHEMA_SYNC_MIN_SECONDS", "300"))
         self.port = int(env.get("PORT", "8080"))
         self.dry_run = flag("DRY_RUN")
-        for name in ("grist_key", "metabase_key", "grist_org"):
-            if not getattr(self, name):
-                raise SystemExit(f"{name.upper()} is empty")
 
 
 class HttpError(Exception):
@@ -191,17 +201,19 @@ class Metabase:
         return self.call(method, path, body)
 
     def managed_databases(self):
-        """{doc_id: database} for the databases this service created."""
-        result = {}
+        """({doc_id: database} for the databases this service created, [ids of all the other databases])."""
+        result, others = {}, []
         for db in self.call("GET", "/api/database")["data"]:
             details = db.get("details") or {}
+            if not (db.get("engine") == "grist" and details.get("managed-by") == MANAGED and details.get("doc-id")):
+                others.append(db["id"])
             if db.get("engine") == "grist" and details.get("managed-by") == MANAGED and details.get("doc-id"):
                 if details["doc-id"] in result:
                     log.warning("two Metabase databases for document %s: %s and %s; keeping the first",
                                 details["doc-id"], result[details["doc-id"]]["id"], db["id"])
                     continue
                 result[details["doc-id"]] = db
-        return result
+        return result, others
 
     def active_users(self):
         """{lower-case e-mail: user id}"""
@@ -226,6 +238,11 @@ class Metabase:
             for m in entries:
                 result.setdefault(m["group_id"], {})[int(user_id)] = m["membership_id"]
         return result
+
+
+def is_all_users_group(group):
+    return group.get("magic_group_type") == "all-internal-users" or group["name"] in ("All Users",
+                                                                                      "Tous les utilisateurs")
 
 
 def is_admin_group(group):
@@ -258,6 +275,7 @@ class Reconciler:
         self.seen_update = {}      # doc_id -> Grist updatedAt at the last schema sync we asked for
         self.synced_at = {}        # doc_id -> time of that sync
         self.labels_pending = set()  # database ids whose Grist labels are still to apply
+        self.sync_budget = 0       # schema syncs still allowed in the current pass
         self.status = {"last_success": None, "last_error": None, "passes": 0, "summary": {}}
 
     # ---- desired permissions -----------------------------------------------------------------------------------
@@ -293,7 +311,7 @@ class Reconciler:
         summary["readable_docs"] = len(docs)
 
         # 2. What Metabase has.
-        dbs = mb.managed_databases()
+        dbs, other_dbs = mb.managed_databases()
         users = mb.active_users()
         groups = mb.groups()
         doc_groups = {}
@@ -314,6 +332,17 @@ class Reconciler:
                     mb.write("DELETE", f"/api/permissions/membership/{membership_id}",
                              what=f"- user {user_id} leaves group {group['name']!r}")
                     summary["members_removed"] += 1
+
+        # 3b. Saved questions: Metabase shows them to whoever can read their collection. Keep "All Users" out of the
+        #     shared collections, or one owner saving a question in "Our analytics" publishes their document.
+        collections_ok = True
+        if cfg.shared_collections == "closed":
+            try:
+                collections_ok = self.close_shared_collections(groups)
+            except HttpError as e:
+                collections_ok = False
+                summary["errors"] += 1
+                log.error("shared collections not closed, no access is granted in this pass: %s", e)
 
         # 4. Groups and databases for newly published documents. A database is only created once one of its owners
         #    has a Metabase account; its group exists (empty) before it does.
@@ -356,7 +385,15 @@ class Reconciler:
                 if not self.same_perms(current, wanted):
                     changes.setdefault(str(g["id"]), {})[str(db["id"])] = wanted
                     summary["perms_fixed"] += 1
-        perms_ok = True
+        # Metabase gives a new group full access to every existing database: the groups of this service get none on
+        # the databases it does not manage (an administrator's warehouse, say).
+        for group in doc_groups.values():
+            for db_id in other_dbs:
+                current = graph["groups"].get(str(group["id"]), {}).get(str(db_id))
+                if not self.same_perms(current, self.CLOSED):
+                    changes.setdefault(str(group["id"]), {})[str(db_id)] = self.CLOSED
+                    summary["perms_fixed"] += 1
+        perms_ok = collections_ok
         if changes:
             try:
                 mb.write("PUT", "/api/permissions/graph?skip-graph=true",
@@ -393,6 +430,13 @@ class Reconciler:
                 group = doc_groups.get(doc_id)
                 if not group or doc_id not in dbs or not self.closed_in(graph, dbs[doc_id], group, groups):
                     continue
+                if any(not self.same_perms(graph["groups"].get(str(group["id"]), {}).get(str(db_id)), self.CLOSED)
+                       for db_id in other_dbs):
+                    if not cfg.dry_run:
+                        log.error("group %r still has access to a database this service does not manage: no member "
+                                  "added", group["name"])
+                        summary["errors"] += 1
+                    continue
                 current = memberships.get(group["id"], {})
                 for user_id in members_wanted(doc_id) - set(current):
                     try:
@@ -404,6 +448,7 @@ class Reconciler:
                         log.error("membership not added: %s", e)
 
         # 7. Upkeep of published documents: names, the reader key, schema syncs, labels.
+        self.sync_budget = 5
         for doc_id, db in dbs.items():
             if doc_id not in docs:
                 continue
@@ -449,6 +494,21 @@ class Reconciler:
         summary["published"] = sum(1 for d in dbs if d in docs)
         return summary
 
+    def close_shared_collections(self, groups):
+        """No access for "All Users" to any shared collection. True when that holds (or was just applied)."""
+        all_users = next((g for g in groups if is_all_users_group(g)), None)
+        if all_users is None:
+            log.error("Metabase group 'All Users' not found: shared collections not checked")
+            return False
+        graph = self.mb.call("GET", "/api/collection/graph")
+        opened = {cid: "none" for cid, level in graph["groups"].get(str(all_users["id"]), {}).items()
+                  if level != "none"}
+        if opened:
+            self.mb.write("PUT", "/api/collection/graph",
+                          {"revision": graph["revision"], "groups": {str(all_users["id"]): opened}},
+                          what=f"~ shared collections closed to All Users: {sorted(opened)}")
+        return True
+
     def closed_in(self, graph, db, own_group, groups):
         """True when, in `graph`, `db` is closed to every group but Administrators and its own."""
         for g in groups:
@@ -487,12 +547,19 @@ class Reconciler:
                 or int(details.get("refresh-seconds") or 0) != self.cfg.refresh):
             mb.write("PUT", f"/api/database/{db['id']}", {"details": self.details(doc_id)},
                      what=f"~ database {db['id']}: connection settings updated")
-        # The document was edited: its columns may have changed. One sync per document per SCHEMA_SYNC_MIN_SECONDS.
-        if doc_id not in self.seen_update:
-            self.seen_update[doc_id] = doc["updated_at"]
-        elif (doc["updated_at"] != self.seen_update[doc_id]
-              and now - self.synced_at.get(doc_id, 0) >= self.cfg.schema_sync_min):
+        # The document was edited: its tables or columns may have changed. Ask Metabase for a schema sync, at most
+        # once per document per SCHEMA_SYNC_MIN_SECONDS and a few per pass (each sync downloads the document).
+        # After a restart nothing is remembered: documents edited in the last 24 hours are synced once.
+        if doc_id in self.seen_update:
+            edited = doc["updated_at"] != self.seen_update[doc_id]
+        else:
+            edited = self.edited_recently(doc["updated_at"])
+            if not edited:
+                self.seen_update[doc_id] = doc["updated_at"]
+        if (edited and self.sync_budget > 0
+                and now - self.synced_at.get(doc_id, 0) >= self.cfg.schema_sync_min):
             mb.write("POST", f"/api/database/{db['id']}/sync_schema", what=f"~ sync of database {db['id']} (edited)")
+            self.sync_budget -= 1
             self.seen_update[doc_id] = doc["updated_at"]
             self.synced_at[doc_id] = now
             self.labels_pending.add(db["id"])
@@ -500,6 +567,14 @@ class Reconciler:
             if db.get("initial_sync_status") == "complete":
                 self.apply_labels(db["id"], doc_id)
                 self.labels_pending.discard(db["id"])
+
+    @staticmethod
+    def edited_recently(updated_at, hours=24):
+        try:
+            when = dt.datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        return (dt.datetime.now(dt.timezone.utc) - when).total_seconds() < hours * 3600
 
     def apply_labels(self, db_id, doc_id):
         """Grist column labels ("Date de commande") become Metabase display names."""
