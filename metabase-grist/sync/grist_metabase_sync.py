@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""grist-metabase-sync: publish the documents of one Grist team site to Metabase, each to its Grist owners only.
+
+Metabase (open source) lets only administrators add a database, and gives rights per group. This service does both
+on behalf of the users, with no action from them. At every pass it
+
+  1. lists the documents of the team site that a *viewer* Grist account can read (Grist REST API). A document its
+     owner made private is not listed, so it never reaches Metabase;
+  2. reads who owns each of them in Grist's home database (read-only PostgreSQL role, five tables, see
+     grist-db-role.sql). Grist stores inheritance (team -> workspace -> document) as nested groups, so the owners of
+     a document are the members of its "owners" group and of the groups nested in it;
+  3. makes Metabase match: one database (engine "grist") and one group per document; the database is closed to
+     every other group; the group's members are the Metabase users whose e-mail is an owner's.
+
+The pass is a reconciliation: it compares what Grist says with what Metabase has and applies the difference, so it
+can be interrupted, restarted or run twice without harm. It keeps no state of its own.
+
+Rights are removed before they are granted, and a pass that cannot read Grist or its database changes nothing.
+
+Environment (all required unless a default is given):
+  GRIST_URL                  Grist as seen from this service, e.g. http://grist:8484
+  GRIST_URL_FOR_METABASE     Grist as seen from Metabase (default: GRIST_URL)
+  GRIST_ORG                  the team site: its domain ("equipe") or numeric id
+  GRIST_API_KEY              API key of the viewer account; it is stored in each Metabase database
+  GRIST_DB_DSN               postgresql://grist_metabase_ro:...@grist-db:5432/grist
+  METABASE_URL               e.g. http://metabase:3000
+  METABASE_API_KEY           a Metabase API key of the Administrators group
+  SYNC_INTERVAL_SECONDS      pause between passes (default 60)
+  REFRESH_SECONDS            freshness of the driver's snapshots (default 60)
+  OWNERS                     "effective" (default): direct owners and those who inherit ownership from the
+                             workspace or the team; "direct": only owners named on the document itself
+  ALLOW_NATIVE_SQL           "true" to let owners write SQL on their documents (default: query builder only)
+  ORPHAN_DELETE_AFTER_DAYS   delete the Metabase database of a document unreadable for this long (default 30;
+                             -1: never). Deleting a database deletes the questions built on it.
+  SCHEMA_SYNC_MIN_SECONDS    at most one Metabase schema sync per edited document in this time (default 900)
+  PORT                       health endpoint: /healthz, /status (default 8080; 0 to disable)
+  DRY_RUN                    "true": log what would change, change nothing
+
+    python3 grist_metabase_sync.py            # run forever
+    python3 grist_metabase_sync.py --once     # one pass (exit code 1 if it failed)
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+log = logging.getLogger("grist-metabase-sync")
+
+MANAGED = "grist-metabase-sync"
+GROUP_PREFIX = "Grist · "
+GROUP_RE = re.compile(r"^Grist · .* \[([A-Za-z0-9_-]+)\]$")
+ORPHAN_RE = re.compile(r"^\[inaccessible depuis (\d{4}-\d{2}-\d{2})\] ")
+# Grist's built-in pseudo users: never owners of anything published.
+SPECIAL_EMAILS = {"everyone@getgrist.com", "anon@getgrist.com", "support@getgrist.com", "preview@getgrist.com"}
+
+OWNERS_SQL = """
+WITH RECURSIVE owner_groups(doc_id, group_id, direct) AS (
+    SELECT a.doc_id, a.group_id, true
+      FROM acl_rules a JOIN groups g ON g.id = a.group_id
+     WHERE a.doc_id = ANY(%s) AND g.name = 'owners'
+  UNION
+    SELECT og.doc_id, gg.subgroup_id, false
+      FROM owner_groups og JOIN group_groups gg ON gg.group_id = og.group_id
+)
+SELECT og.doc_id, lower(l.email) AS email, bool_or(og.direct) AS direct
+  FROM owner_groups og
+  JOIN group_users gu ON gu.group_id = og.group_id
+  JOIN logins l ON l.user_id = gu.user_id
+ GROUP BY og.doc_id, lower(l.email)
+"""
+
+
+class Config:
+    def __init__(self, env=os.environ):
+        def flag(name):
+            return env.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+        self.grist_url = env["GRIST_URL"].rstrip("/")
+        self.grist_url_for_metabase = env.get("GRIST_URL_FOR_METABASE", self.grist_url).rstrip("/")
+        self.grist_org = env["GRIST_ORG"].strip()
+        self.grist_key = env["GRIST_API_KEY"].strip()
+        self.grist_dsn = env["GRIST_DB_DSN"]
+        self.metabase_url = env["METABASE_URL"].rstrip("/")
+        self.metabase_key = env["METABASE_API_KEY"].strip()
+        self.interval = int(env.get("SYNC_INTERVAL_SECONDS", "60"))
+        self.refresh = int(env.get("REFRESH_SECONDS", "60"))
+        self.owners = env.get("OWNERS", "effective").strip().lower()
+        if self.owners not in ("effective", "direct"):
+            raise SystemExit("OWNERS must be 'effective' or 'direct'")
+        self.native_sql = flag("ALLOW_NATIVE_SQL")
+        self.orphan_days = int(env.get("ORPHAN_DELETE_AFTER_DAYS", "30"))
+        self.schema_sync_min = int(env.get("SCHEMA_SYNC_MIN_SECONDS", "900"))
+        self.port = int(env.get("PORT", "8080"))
+        self.dry_run = flag("DRY_RUN")
+        for name in ("grist_key", "metabase_key", "grist_org"):
+            if not getattr(self, name):
+                raise SystemExit(f"{name.upper()} is empty")
+
+
+class HttpError(Exception):
+    def __init__(self, method, url, status, body):
+        super().__init__(f"{method} {url} -> {status}: {body[:300]}")
+        self.status, self.body = status, body
+
+
+def http(method, url, headers, body=None, timeout=120):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, method=method, data=data,
+                                 headers={"Content-Type": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            text = resp.read().decode()
+            return json.loads(text) if text else None
+    except urllib.error.HTTPError as e:
+        raise HttpError(method, url, e.code, e.read().decode(errors="replace")) from None
+
+
+class Grist:
+    """The team site as the viewer account sees it."""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+
+    def get(self, path):
+        return http("GET", self.cfg.grist_url + path, {"Authorization": "Bearer " + self.cfg.grist_key})
+
+    def readable_docs(self):
+        """{doc_id: {"name", "workspace", "updated_at"}} for the documents of the team site the account can open."""
+        docs = {}
+        org = urllib.parse.quote(self.cfg.grist_org, safe="")
+        for ws in self.get(f"/api/orgs/{org}/workspaces"):
+            if ws.get("removedAt"):
+                continue
+            for doc in ws.get("docs", []):
+                # in the trash, a fork, or a tutorial/template: not a document to publish
+                if doc.get("removedAt") or doc.get("trunkId") or doc.get("type"):
+                    continue
+                if not doc.get("access"):
+                    continue
+                docs[doc["id"]] = {"name": doc["name"], "workspace": ws["name"], "updated_at": doc.get("updatedAt")}
+        return docs
+
+    def column_labels(self, doc_id, table):
+        cols = self.get(f"/api/docs/{doc_id}/tables/{urllib.parse.quote(table, safe='')}/columns")["columns"]
+        return {c["id"]: c["fields"].get("label") for c in cols}
+
+
+def grist_owners(cfg: Config, doc_ids):
+    """{doc_id: set of lower-case e-mails} from Grist's home database."""
+    import psycopg  # imported here so that --help and the unit tests need no driver
+
+    owners = {doc_id: set() for doc_id in doc_ids}
+    if not doc_ids:
+        return owners
+    with psycopg.connect(cfg.grist_dsn, connect_timeout=10, autocommit=True) as conn:
+        conn.execute("SET default_transaction_read_only = on")
+        for doc_id, email, direct in conn.execute(OWNERS_SQL, (list(doc_ids),)):
+            if email in SPECIAL_EMAILS:
+                continue
+            if cfg.owners == "direct" and not direct:
+                continue
+            owners[doc_id].add(email)
+    return owners
+
+
+class Metabase:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+
+    def call(self, method, path, body=None):
+        return http(method, self.cfg.metabase_url + path, {"x-api-key": self.cfg.metabase_key}, body)
+
+    def write(self, method, path, body=None, what=""):
+        """A change to Metabase: logged, and skipped in dry-run mode."""
+        log.info("%s%s", "[dry-run] " if self.cfg.dry_run else "", what or f"{method} {path}")
+        if self.cfg.dry_run:
+            return None
+        return self.call(method, path, body)
+
+    def managed_databases(self):
+        """{doc_id: database} for the databases this service created."""
+        result = {}
+        for db in self.call("GET", "/api/database")["data"]:
+            details = db.get("details") or {}
+            if db.get("engine") == "grist" and details.get("managed-by") == MANAGED and details.get("doc-id"):
+                if details["doc-id"] in result:
+                    log.warning("two Metabase databases for document %s: %s and %s; keeping the first",
+                                details["doc-id"], result[details["doc-id"]]["id"], db["id"])
+                    continue
+                result[details["doc-id"]] = db
+        return result
+
+    def active_users(self):
+        """{lower-case e-mail: user id}"""
+        users, offset = {}, 0
+        while True:
+            page = self.call("GET", f"/api/user?limit=500&offset={offset}")
+            data = page["data"] if isinstance(page, dict) else page
+            for u in data:
+                if u.get("is_active", True) and u.get("email"):
+                    users[u["email"].lower()] = u["id"]
+            offset += len(data)
+            if not isinstance(page, dict) or not data or offset >= page.get("total", 0):
+                return users
+
+    def groups(self):
+        return self.call("GET", "/api/permissions/group")
+
+    def memberships(self):
+        """{group id: {user id: membership id}}"""
+        result = {}
+        for user_id, entries in self.call("GET", "/api/permissions/membership").items():
+            for m in entries:
+                result.setdefault(m["group_id"], {})[int(user_id)] = m["membership_id"]
+        return result
+
+
+def is_admin_group(group):
+    return group.get("magic_group_type") == "admin" or group["name"] in ("Administrators", "Administrateurs")
+
+
+def group_name(doc):
+    return f"{GROUP_PREFIX}{doc['name'][:120]} [{doc['id']}]"
+
+
+def database_name(doc):
+    return f"{doc['workspace']} / {doc['name']}"[:250]
+
+
+def night_schedules():
+    """Metabase re-reads each database once a night instead of every hour: each read downloads the document. The
+    service asks for a schema sync itself when a document was edited."""
+    hour = random.randint(0, 5)
+    return {"metadata_sync": {"schedule_type": "daily", "schedule_hour": hour, "schedule_minute": random.randint(0, 59)},
+            "cache_field_values": {"schedule_type": "daily", "schedule_hour": hour + 1, "schedule_minute": 0}}
+
+
+class Reconciler:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.grist = Grist(cfg)
+        self.mb = Metabase(cfg)
+        # In-memory only, rebuilt after a restart at the cost of a few extra calls.
+        self.retry_after = {}      # doc_id -> time before which creating its database is not retried
+        self.seen_update = {}      # doc_id -> Grist updatedAt at the last schema sync we asked for
+        self.synced_at = {}        # doc_id -> time of that sync
+        self.labels_pending = set()  # database ids whose Grist labels are still to apply
+        self.status = {"last_success": None, "last_error": None, "passes": 0, "summary": {}}
+
+    # ---- desired permissions -----------------------------------------------------------------------------------
+
+    def open_perms(self):
+        return {"view-data": "unrestricted",
+                "create-queries": "query-builder-and-native" if self.cfg.native_sql else "query-builder",
+                "download": {"schemas": "full"}}
+
+    CLOSED = {"view-data": "unrestricted", "create-queries": "no", "download": {"schemas": "none"}}
+
+    @staticmethod
+    def same_perms(current, wanted):
+        current = current or {}
+        download = current.get("download") or {}
+        return (current.get("view-data") == wanted["view-data"]
+                and current.get("create-queries", "no") == wanted["create-queries"]
+                and (download.get("schemas", "none") if isinstance(download, dict) else download)
+                == wanted["download"]["schemas"])
+
+    # ---- one pass ----------------------------------------------------------------------------------------------
+
+    def run_once(self):
+        cfg, mb = self.cfg, self.mb
+        summary = {"readable_docs": 0, "published": 0, "created": 0, "members_added": 0, "members_removed": 0,
+                   "perms_fixed": 0, "orphans": 0, "deleted": 0, "skipped": 0, "errors": 0}
+
+        # 1. What Grist says. Any failure here aborts the pass before Metabase is touched.
+        docs = self.grist.readable_docs()
+        for doc_id, doc in docs.items():
+            doc["id"] = doc_id
+        owners = grist_owners(cfg, list(docs))
+        summary["readable_docs"] = len(docs)
+
+        # 2. What Metabase has.
+        dbs = mb.managed_databases()
+        users = mb.active_users()
+        groups = mb.groups()
+        doc_groups = {}
+        for g in groups:
+            m = GROUP_RE.match(g["name"])
+            if m:
+                doc_groups[m.group(1)] = g
+        memberships = mb.memberships()
+
+        def members_wanted(doc_id):
+            return {users[e] for e in owners.get(doc_id, ()) if e in users}
+
+        # 3. Revocations first: nobody keeps a database whose document they no longer own, or that became unreadable.
+        for doc_id, group in doc_groups.items():
+            wanted = members_wanted(doc_id) if doc_id in docs else set()
+            for user_id, membership_id in memberships.get(group["id"], {}).items():
+                if user_id not in wanted:
+                    mb.write("DELETE", f"/api/permissions/membership/{membership_id}",
+                             what=f"- user {user_id} leaves group {group['name']!r}")
+                    summary["members_removed"] += 1
+
+        # 4. Groups and databases for newly published documents. A database is only created once one of its owners
+        #    has a Metabase account; its group exists (empty) before it does.
+        now = time.time()
+        for doc_id, doc in docs.items():
+            if not members_wanted(doc_id):
+                continue
+            try:
+                if doc_id not in doc_groups:
+                    group = mb.write("POST", "/api/permissions/group", {"name": group_name(doc)},
+                                     what=f"+ group {group_name(doc)!r}")
+                    if group:
+                        doc_groups[doc_id] = group
+                        groups.append(group)
+                if doc_id not in dbs and self.retry_after.get(doc_id, 0) <= now:
+                    db = mb.write("POST", "/api/database", {
+                        "engine": "grist", "name": database_name(doc),
+                        "details": self.details(doc_id, hold=True),
+                        "schedules": night_schedules(),
+                    }, what=f"+ database {database_name(doc)!r} ({doc_id})")
+                    if db:
+                        dbs[doc_id] = db
+                        summary["created"] += 1
+            except HttpError as e:
+                # Typically: the document has access rules that keep a viewer from reading all of it.
+                self.retry_after[doc_id] = now + 3600
+                summary["skipped"] += 1
+                log.warning("cannot publish %r (%s), next try in an hour: %s", doc["name"], doc_id, e)
+
+        # 5. Permissions: every managed database is closed to every group but Administrators and its own.
+        graph = mb.call("GET", "/api/permissions/graph")
+        changes = {}
+        for doc_id, db in dbs.items():
+            own = doc_groups.get(doc_id, {}).get("id")
+            for g in groups:
+                if is_admin_group(g):
+                    continue
+                wanted = self.open_perms() if g["id"] == own else self.CLOSED
+                current = graph["groups"].get(str(g["id"]), {}).get(str(db["id"]))
+                if not self.same_perms(current, wanted):
+                    changes.setdefault(str(g["id"]), {})[str(db["id"])] = wanted
+                    summary["perms_fixed"] += 1
+        perms_ok = True
+        if changes:
+            try:
+                mb.write("PUT", "/api/permissions/graph?skip-graph=true",
+                         {"revision": graph["revision"], "groups": changes},
+                         what=f"~ permissions: {summary['perms_fixed']} (group, database) pairs set")
+            except HttpError as e:
+                perms_ok = False
+                summary["errors"] += 1
+                log.error("permissions not applied, no access is granted in this pass: %s", e)
+
+        # 6. Only now, release the databases created on hold and let the owners in. A database is released once the
+        #    permissions *read back* from Metabase show it closed.
+        if perms_ok and changes and not cfg.dry_run:
+            graph = mb.call("GET", "/api/permissions/graph")
+        if perms_ok:
+            for doc_id, db in dbs.items():
+                if not self.closed_in(graph, db, doc_groups.get(doc_id), groups):
+                    if not cfg.dry_run:
+                        log.error("database %s is not closed in Metabase's permissions: not released", db["id"])
+                        summary["errors"] += 1
+                    continue
+                if (db.get("details") or {}).get("hold") and doc_id in docs:
+                    try:
+                        mb.write("PUT", f"/api/database/{db['id']}", {"details": self.details(doc_id, hold=False)},
+                                 what=f"~ database {db['id']} released")
+                        mb.write("POST", f"/api/database/{db['id']}/sync_schema", what=f"~ sync of database {db['id']}")
+                        self.labels_pending.add(db["id"])
+                        self.seen_update[doc_id] = docs[doc_id]["updated_at"]
+                        self.synced_at[doc_id] = now
+                    except HttpError as e:
+                        summary["errors"] += 1
+                        log.error("database %s not released: %s", db["id"], e)
+            for doc_id, doc in docs.items():
+                group = doc_groups.get(doc_id)
+                if not group or doc_id not in dbs or not self.closed_in(graph, dbs[doc_id], group, groups):
+                    continue
+                current = memberships.get(group["id"], {})
+                for user_id in members_wanted(doc_id) - set(current):
+                    try:
+                        mb.write("POST", "/api/permissions/membership", {"group_id": group["id"], "user_id": user_id},
+                                 what=f"+ user {user_id} joins group {group['name']!r}")
+                        summary["members_added"] += 1
+                    except HttpError as e:
+                        summary["errors"] += 1
+                        log.error("membership not added: %s", e)
+
+        # 7. Upkeep of published documents: names, the reader key, schema syncs, labels.
+        for doc_id, db in dbs.items():
+            if doc_id not in docs:
+                continue
+            doc = docs[doc_id]
+            try:
+                self.upkeep(doc, db, doc_groups.get(doc_id), now)
+            except HttpError as e:
+                summary["errors"] += 1
+                log.error("upkeep of %r failed: %s", doc["name"], e)
+
+        # 8. Documents that are no longer readable: their group was emptied in step 3; mark, and delete after the
+        #    grace period.
+        today = dt.date.today()
+        for doc_id, db in dbs.items():
+            if doc_id in docs:
+                continue
+            summary["orphans"] += 1
+            try:
+                m = ORPHAN_RE.match(db["name"])
+                if not m:
+                    mb.write("PUT", f"/api/database/{db['id']}",
+                             {"name": f"[inaccessible depuis {today.isoformat()}] {db['name']}"[:254]},
+                             what=f"~ database {db['id']} ({doc_id}) marked inaccessible")
+                elif 0 <= cfg.orphan_days <= (today - dt.date.fromisoformat(m.group(1))).days:
+                    mb.write("DELETE", f"/api/database/{db['id']}", what=f"- database {db['name']!r} deleted")
+                    if doc_id in doc_groups:
+                        mb.write("DELETE", f"/api/permissions/group/{doc_groups[doc_id]['id']}",
+                                 what=f"- group {doc_groups[doc_id]['name']!r} deleted")
+                    summary["deleted"] += 1
+            except HttpError as e:
+                summary["errors"] += 1
+                log.error("orphan %s: %s", db["id"], e)
+        # groups left without a database (database deleted by hand): remove them
+        for doc_id, group in doc_groups.items():
+            if doc_id not in dbs and doc_id not in docs:
+                try:
+                    mb.write("DELETE", f"/api/permissions/group/{group['id']}",
+                             what=f"- group {group['name']!r} deleted (no database)")
+                except HttpError as e:
+                    summary["errors"] += 1
+                    log.error("group %s: %s", group["id"], e)
+
+        summary["published"] = sum(1 for d in dbs if d in docs)
+        return summary
+
+    def closed_in(self, graph, db, own_group, groups):
+        """True when, in `graph`, `db` is closed to every group but Administrators and its own."""
+        for g in groups:
+            if is_admin_group(g) or (own_group and g["id"] == own_group["id"]):
+                continue
+            if not self.same_perms(graph["groups"].get(str(g["id"]), {}).get(str(db["id"])), self.CLOSED):
+                return False
+        return True
+
+    def key_id(self):
+        """Tells which reader key a database was given (Metabase never returns the key itself)."""
+        return hashlib.sha256(self.cfg.grist_key.encode()).hexdigest()[:12]
+
+    def details(self, doc_id, hold=False):
+        details = {"grist-url": self.cfg.grist_url_for_metabase, "doc-id": doc_id, "api-key": self.cfg.grist_key,
+                   "refresh-seconds": self.cfg.refresh, "respect-access-rules": False,
+                   "managed-by": MANAGED, "key-id": self.key_id(), "let-user-control-scheduling": True,
+                   # The driver shows an empty document while this is true: Metabase opens a new database to
+                   # "All Users" before this service can close it. (Metabase merges details: always send it.)
+                   "hold": bool(hold)}
+        return details
+
+    def upkeep(self, doc, db, group, now):
+        mb, doc_id = self.mb, doc["id"]
+        details = db.get("details") or {}
+        if details.get("hold"):
+            return
+        if db["name"] != database_name(doc):
+            mb.write("PUT", f"/api/database/{db['id']}", {"name": database_name(doc)},
+                     what=f"~ database {db['id']} renamed {database_name(doc)!r}")
+        if group and group["name"] != group_name(doc):
+            mb.write("PUT", f"/api/permissions/group/{group['id']}", {"name": group_name(doc)},
+                     what=f"~ group {group['id']} renamed {group_name(doc)!r}")
+        if (details.get("grist-url") != self.cfg.grist_url_for_metabase
+                or details.get("key-id") != self.key_id()
+                or int(details.get("refresh-seconds") or 0) != self.cfg.refresh):
+            mb.write("PUT", f"/api/database/{db['id']}", {"details": self.details(doc_id)},
+                     what=f"~ database {db['id']}: connection settings updated")
+        # The document was edited: its columns may have changed. One sync per document per SCHEMA_SYNC_MIN_SECONDS.
+        if doc_id not in self.seen_update:
+            self.seen_update[doc_id] = doc["updated_at"]
+        elif (doc["updated_at"] != self.seen_update[doc_id]
+              and now - self.synced_at.get(doc_id, 0) >= self.cfg.schema_sync_min):
+            mb.write("POST", f"/api/database/{db['id']}/sync_schema", what=f"~ sync of database {db['id']} (edited)")
+            self.seen_update[doc_id] = doc["updated_at"]
+            self.synced_at[doc_id] = now
+            self.labels_pending.add(db["id"])
+        elif db["id"] in self.labels_pending and now - self.synced_at.get(doc_id, 0) >= 20:
+            if db.get("initial_sync_status") == "complete":
+                self.apply_labels(db["id"], doc_id)
+                self.labels_pending.discard(db["id"])
+
+    def apply_labels(self, db_id, doc_id):
+        """Grist column labels ("Date de commande") become Metabase display names."""
+        if self.cfg.dry_run:
+            return
+        meta = self.mb.call("GET", f"/api/database/{db_id}/metadata?include_hidden=true")
+        for table in meta.get("tables", []):
+            try:
+                labels = self.grist.column_labels(doc_id, table["name"])
+            except HttpError:
+                continue
+            for field in table.get("fields", []):
+                label = labels.get(field["name"])
+                if label and label != field["name"] and label != field.get("display_name"):
+                    self.mb.call("PUT", f"/api/field/{field['id']}", {"display_name": label})
+
+    # ---- loop --------------------------------------------------------------------------------------------------
+
+    def safe_pass(self):
+        started = time.time()
+        try:
+            summary = self.run_once()
+            self.status.update(last_success=time.time(), summary=summary, last_error=None)
+            changed = {k: v for k, v in summary.items() if v and k not in ("readable_docs", "published", "orphans")}
+            log.log(logging.INFO if changed else logging.DEBUG, "pass ok in %.1fs: %s", time.time() - started, summary)
+            return summary["errors"] == 0
+        except Exception as e:  # noqa: BLE001 - a failed pass must never stop the loop
+            self.status["last_error"] = f"{type(e).__name__}: {e}"[:500]
+            log.error("pass failed, nothing more is changed until the next one: %s", self.status["last_error"])
+            return False
+        finally:
+            self.status["passes"] += 1
+
+
+def serve_health(reconciler: Reconciler, port: int):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            st = reconciler.status
+            age = None if st["last_success"] is None else time.time() - st["last_success"]
+            healthy = age is not None and age < max(180, 3 * reconciler.cfg.interval)
+            if self.path == "/healthz":
+                code, body = (200, {"ok": True}) if healthy or st["passes"] == 0 else (503, {"ok": False})
+            elif self.path == "/status":
+                code, body = 200, {"healthy": healthy, "seconds_since_last_success": age,
+                                   "passes": st["passes"], "last_error": st["last_error"], "summary": st["summary"]}
+            else:
+                code, body = 404, {"error": "not found"}
+            payload = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def main(argv):
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(), stream=sys.stdout,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    cfg = Config()
+    reconciler = Reconciler(cfg)
+    if "--once" in argv:
+        return 0 if reconciler.safe_pass() else 1
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    if cfg.port:
+        serve_health(reconciler, cfg.port)
+    log.info("started: team %r of %s -> %s, every %ds%s", cfg.grist_org, cfg.grist_url, cfg.metabase_url,
+             cfg.interval, " (dry run)" if cfg.dry_run else "")
+    while not stop.is_set():
+        reconciler.safe_pass()
+        stop.wait(cfg.interval)
+    log.info("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

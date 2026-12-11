@@ -35,7 +35,7 @@ def col(cid, label, type_, **extra):
 
 
 ws = WORKSPACE or api("GET", "/api/orgs/current/workspaces")[0]["id"]
-doc = api("POST", f"/api/workspaces/{ws}/docs", {"name": "Ventes démo"})
+doc = api("POST", f"/api/workspaces/{ws}/docs", {"name": os.environ.get("GRIST_DOC_NAME", "Ventes démo")})
 base = f"/api/docs/{doc}"
 
 api("POST", base + "/tables", {"tables": [

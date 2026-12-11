@@ -1,2 +1,5 @@
 plugins/*
 !plugins/.gitkeep
+.env
+tests/.lab/
+__pycache__/

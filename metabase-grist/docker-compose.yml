@@ -1,27 +1,57 @@
-# Grist + Metabase on the same host/cluster, sharing Grist's document volume.
+# Grist (one team site, home database on PostgreSQL) + Metabase + the sync service, as on the target cluster.
 #
-#   docker compose up -d
+#   docker compose up -d                       # Grist, Metabase and their databases
+#   python3 scripts/bootstrap_demo.py          # accounts, keys, read-only PostgreSQL role -> writes .env
+#   docker compose --profile sync up -d sync   # the sync service
+#
 #   Grist    -> http://localhost:8484
 #   Metabase -> http://localhost:3000
 #
-# Metabase reads the .grist files (SQLite) through a READ-ONLY mount of Grist's
-# /persist volume, either with the built-in SQLite driver or with the "grist"
-# driver of this folder (plugins/grist.metabase-driver.jar).
+# Metabase reads Grist through its REST API only (the "grist" driver, plugins/grist.metabase-driver.jar): the two
+# applications share no volume.
 
 name: grist-metabase
 
 services:
+  grist-db:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    environment:
+      POSTGRES_DB: grist
+      POSTGRES_USER: grist
+      POSTGRES_PASSWORD: ${GRIST_DB_PASS:-grist}
+    volumes:
+      - grist-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U grist"]
+      interval: 5s
+      retries: 20
+    ports:
+      # for the tests run from the host (tests/owners_test.py)
+      - "127.0.0.1:5433:5432"
+
   grist:
     image: ${GRIST_IMAGE:-gristlabs/grist:latest}
+    depends_on:
+      grist-db:
+        condition: service_healthy
     environment:
       GRIST_SESSION_SECRET: ${GRIST_SESSION_SECRET:-change-me-in-prod}
-      # Single-user demo login: everyone is this user. Use OIDC/SAML in production.
+      # One team site: only its documents are published to Metabase.
+      GRIST_SINGLE_ORG: ${GRIST_TEAM:-equipe}
+      # Owner of the team site. Without a login system everyone is this user: use OIDC/SAML in production.
       GRIST_DEFAULT_EMAIL: ${GRIST_DEFAULT_EMAIL:-admin@example.com}
       GRIST_ADMIN_EMAIL: ${GRIST_DEFAULT_EMAIL:-admin@example.com}
       # Skip the first-run /boot wizard (configuration comes from env vars).
       GRIST_IN_SERVICE: "true"
-      GRIST_SINGLE_ORG: docs
+      # TEST ONLY: /test/login?username=... logs in as anyone. bootstrap_demo.py and tests/lab.py need it.
+      GRIST_TEST_LOGIN: ${GRIST_TEST_LOGIN:-1}
       APP_HOME_URL: http://localhost:8484
+      TYPEORM_TYPE: postgres
+      TYPEORM_HOST: grist-db
+      TYPEORM_PORT: "5432"
+      TYPEORM_DATABASE: grist
+      TYPEORM_USERNAME: grist
+      TYPEORM_PASSWORD: ${GRIST_DB_PASS:-grist}
     volumes:
       - grist-persist:/persist
     ports:
@@ -55,22 +85,47 @@ services:
       MB_DB_USER: metabase
       MB_DB_PASS: ${MB_DB_PASS:-metabase}
       MB_PLUGINS_DIR: /plugins
+      # Encrypts the Grist API key stored with each database. Set your own in production.
+      MB_ENCRYPTION_SECRET_KEY: ${MB_ENCRYPTION_SECRET_KEY:-change-me-in-prod-at-least-16-chars}
       # Snapshots of Grist documents taken by the grist driver (a cache, lost on restart).
       MB_GRIST_CACHE_DIR: /tmp/metabase-grist
-      # Metabase may only open files under these directories (SQLite + grist drivers).
-      MB_READABLE_PATHS: /grist/docs,/tmp/metabase-grist
+      # Metabase may only open SQLite files under this directory.
+      MB_READABLE_PATHS: /tmp/metabase-grist
       MB_WRITABLE_PATHS: NONE
+      # Grist DateTime values are shown in this time zone.
+      TZ: ${TZ:-Europe/Paris}
+      MB_LOAD_SAMPLE_CONTENT: "false"
       MB_ANON_TRACKING_ENABLED: "false"
       MB_CHECK_FOR_UPDATES: "false"
     volumes:
-      # Grist's documents, read-only for Metabase.
-      - grist-persist:/grist:ro
       - ./plugins:/opt/grist-driver:ro
       - metabase-plugins:/plugins
     ports:
       - "3000:3000"
 
+  sync:
+    profiles: ["sync"]
+    build: ./sync
+    image: grist-metabase-sync:dev
+    depends_on:
+      - grist
+      - metabase
+    environment:
+      GRIST_URL: http://grist:8484
+      GRIST_ORG: ${GRIST_TEAM:-equipe}
+      # Key of the Grist account that is a *viewer* of the team site (written to .env by bootstrap_demo.py).
+      GRIST_API_KEY: ${GRIST_READER_API_KEY:-}
+      # Read-only role limited to the five tables that say who owns which document (sync/grist-db-role.sql).
+      GRIST_DB_DSN: postgresql://grist_metabase_ro:${SYNC_DB_PASS:-}@grist-db:5432/grist
+      METABASE_URL: http://metabase:3000
+      METABASE_API_KEY: ${METABASE_API_KEY:-}
+      SYNC_INTERVAL_SECONDS: ${SYNC_INTERVAL_SECONDS:-30}
+      REFRESH_SECONDS: ${REFRESH_SECONDS:-60}
+    ports:
+      - "127.0.0.1:8085:8080"
+
 volumes:
   grist-persist:
+  grist-db:
   metabase-plugins:
   metabase-db:

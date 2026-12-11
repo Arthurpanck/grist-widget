@@ -5,9 +5,9 @@
 
   * It never reads the live document. Metabase queries a local *snapshot*, refreshed at most every
     `refresh-seconds`, taken through the Grist REST API (`GET /api/docs/:docId/download`), or rebuilt from the
-    records API so that Grist's access rules for the API key's user apply (`respect-access-rules`), or, for a mounted
-    `.grist` file, with SQLite's online backup. Reading the live file directly holds SQLite locks that make Grist's own
-    writes fail with `SQLITE_BUSY`.
+    records API so that Grist's access rules for the API key's user apply (`respect-access-rules`). Reading the live
+    file directly holds SQLite locks that make Grist's own writes fail with `SQLITE_BUSY`.
+  * Snapshots live in `MB_GRIST_CACHE_DIR`; those not refreshed for `MB_GRIST_CACHE_MAX_AGE_HOURS` are deleted.
   * Each query opens its own short-lived SQLite connection on the current snapshot, so a refreshed snapshot is seen at
     once (a pooled connection would keep reading the replaced file).
   * Sync describes the document from Grist's metadata (`_grist_Tables`, `_grist_Tables_column`) instead of SQLite's
@@ -18,10 +18,13 @@
    [clojure.java.jdbc :as jdbc]
    [clojure.string :as str]
    [metabase.driver :as driver]
+   [metabase.driver-api.core :as driver-api]
    [metabase.driver.sql-jdbc.connection :as sql-jdbc.conn]
    [metabase.driver.sql-jdbc.execute :as sql-jdbc.execute]
    [metabase.driver.sql-jdbc.sync :as sql-jdbc.sync]
+   [metabase.driver.sql.query-processor :as sql.qp]
    [metabase.driver.sqlite]
+   [metabase.util.honey-sql-2 :as h2x]
    [metabase.util.json :as json]
    [metabase.util.log :as log])
   (:import
@@ -64,23 +67,16 @@
     (apply str (map #(format "%02x" (bit-and % 0xff)) (take 12 digest)))))
 
 (defn- source
-  "The document `details` describe, as `{:kind :api ...}` or `{:kind :file ...}`."
-  [{:keys [grist-url doc-id api-key doc-path respect-access-rules]}]
-  (cond
-    (not (str/blank? grist-url))
-    (do (when (str/blank? doc-id)
-          (throw (ex-info "Indiquez l'identifiant du document Grist." {:status-code 400})))
-        {:kind    (if (contains? #{true "true"} respect-access-rules) :records :api)
-         :url     (str/replace (str/trim grist-url) #"/+$" "")
-         :doc-id  (str/trim doc-id)
-         :api-key (some-> api-key str/trim not-empty)})
-
-    (not (str/blank? doc-path))
-    {:kind :file, :path (str/trim doc-path)}
-
-    :else
-    (throw (ex-info "Indiquez l'URL du serveur Grist (avec l'identifiant du document et une clé API) ou le chemin d'un fichier .grist."
-                    {:status-code 400}))))
+  "The document `details` describe: `{:kind :api|:records, :url ..., :doc-id ..., :api-key ...}`."
+  [{:keys [grist-url doc-id api-key respect-access-rules]}]
+  (when (str/blank? grist-url)
+    (throw (ex-info "Indiquez l'URL du serveur Grist." {:status-code 400})))
+  (when (str/blank? doc-id)
+    (throw (ex-info "Indiquez l'identifiant du document Grist." {:status-code 400})))
+  {:kind    (if (contains? #{true "true"} respect-access-rules) :records :api)
+   :url     (str/replace (str/trim grist-url) #"/+$" "")
+   :doc-id  (str/trim doc-id)
+   :api-key (some-> api-key str/trim not-empty)})
 
 (defn- snapshot-file
   "One snapshot per document, mode *and API key*: two Metabase databases on the same document with different keys (so
@@ -210,32 +206,66 @@
           (.executeBatch ps)))
       (.commit conn))))
 
-(defn- backup-file!
-  "Copy the mounted `.grist` file with SQLite's online backup, which holds the source's read lock only briefly and
-  gives a consistent copy even while Grist writes to it."
-  [{:keys [path]} ^File dest]
-  (let [src (io/file path)]
-    (when-not (sqlite-file? src)
-      (throw (ex-info (str "Pas un document Grist lisible : " path) {:status-code 400})))
-    (with-open [conn (DriverManager/getConnection (str "jdbc:sqlite:file:" (.getAbsolutePath src) "?mode=ro"))
-                stmt (.createStatement conn)]
-      (.executeUpdate stmt (str "backup to " (.getAbsolutePath dest))))))
-
 (defonce ^:private refreshed-at (atom {}))
+
+(def ^:private empty-snapshot-name "grist-hold-empty.grist")
+
+(defonce ^:private purged-at (atom 0))
+
+(defn- purge-stale-snapshots!
+  "At most once an hour, delete the snapshots (and abandoned partial downloads) not refreshed for
+  `MB_GRIST_CACHE_MAX_AGE_HOURS` hours (default 24): databases removed from Metabase, rotated API keys, documents
+  nobody queries any more. A snapshot that is still needed is simply downloaded again at the next query."
+  []
+  (let [now (System/currentTimeMillis)
+        last-purge @purged-at]
+    (when (and (> (- now last-purge) 3600000)
+               (compare-and-set! purged-at last-purge now))
+      (let [hours  (or (some-> (System/getenv "MB_GRIST_CACHE_MAX_AGE_HOURS") str/trim not-empty parse-long) 24)
+            cutoff (- now (* 3600000 (max 1 hours)))]
+        (doseq [^File f (.listFiles (cache-dir))
+                :when (and (.isFile f)
+                           (str/starts-with? (.getName f) "grist-")
+                           (not= (.getName f) empty-snapshot-name)
+                           (< (.lastModified f) cutoff)
+                           (< (get @refreshed-at (.getPath f) 0) cutoff))]
+          (when (.delete f)
+            (swap! refreshed-at dissoc (.getPath f))
+            (log/infof "Grist snapshot purged: %s" (.getPath f))))))))
 
 (defn- fetch-snapshot! [src ^File target]
   (let [tmp (File/createTempFile "grist-" ".part" (cache-dir))]
     (try
       (case (:kind src)
         :api     (download! src tmp)
-        :records (do (.delete tmp) (build-from-records! src tmp))
-        :file    (backup-file! src tmp))
+        :records (do (.delete tmp) (build-from-records! src tmp)))
       (when-not (sqlite-file? tmp)
         (throw (ex-info "La réponse de Grist n'est pas un document SQLite." {:status-code 400})))
       ;; atomic: queries running on the previous snapshot keep reading it until they close their connection
       (Files/move (.toPath tmp) (.toPath target)
                   (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING StandardCopyOption/ATOMIC_MOVE]))
       (finally (.delete tmp)))))
+
+(defn- held?
+  "A database created with `hold` shows an empty document. Metabase opens a new database to the \"All Users\"
+  group; the sync service creates databases on hold, closes them, and only then releases them."
+  [details]
+  (contains? #{true "true"} (:hold details)))
+
+(defn- empty-snapshot!
+  "Path of a document without any table, served while a database is on hold."
+  ^String []
+  (let [f (io/file (cache-dir) empty-snapshot-name)]
+    (locking empty-snapshot-name
+      (when-not (sqlite-file? f)
+        (.delete f)
+        (with-open [conn (DriverManager/getConnection (str "jdbc:sqlite:" (.getAbsolutePath f)))
+                    stmt (.createStatement conn)]
+          (.executeUpdate stmt "CREATE TABLE _grist_Tables (id INTEGER PRIMARY KEY, tableId TEXT)")
+          (.executeUpdate stmt (str "CREATE TABLE _grist_Tables_column (id INTEGER PRIMARY KEY, parentId INTEGER,"
+                                    " parentPos NUMERIC, colId TEXT, type TEXT, label TEXT, isFormula INTEGER,"
+                                    " formula TEXT, description TEXT)")))))
+    (.getPath f)))
 
 (defn- ensure-snapshot!
   "Path of an up-to-date snapshot of the document `details` describe, refreshing it when older than
@@ -253,7 +283,9 @@
           (try
             (fetch-snapshot! src target)
             (swap! refreshed-at assoc k (System/currentTimeMillis))
-            (log/infof "Grist snapshot refreshed: %s -> %s" (or (:doc-id src) (:path src)) k)
+            (log/infof "Grist snapshot refreshed: %s -> %s" (:doc-id src) k)
+            (try (purge-stale-snapshots!)
+                 (catch Throwable e (log/warn e "Grist snapshot purge failed")))
             (catch Throwable e
               (cond
                 ;; access revoked or key invalid: fail closed, never keep serving data the key may no longer see
@@ -292,11 +324,15 @@
   ((get-method sql-jdbc.conn/connection-details->spec :sqlite)
    :sqlite
    (-> details
-       (dissoc :grist-url :doc-id :api-key :doc-path :refresh-seconds :respect-access-rules)
-       (assoc :db (ensure-snapshot! details) :read-only? true))))
+       (dissoc :grist-url :doc-id :api-key :refresh-seconds :respect-access-rules :hold :managed-by :key-id)
+       (assoc :db (if (held? details) (empty-snapshot!) (ensure-snapshot! details))
+              :read-only? true))))
 
 (defmethod driver/can-connect? :grist
   [driver details]
+  ;; on hold too, check that Grist lets this key read the document
+  (when (held? details)
+    (ensure-snapshot! details))
   (sql-jdbc.conn/can-connect-with-spec? (sql-jdbc.conn/connection-details->spec driver details)))
 
 (defn- database-details [db-or-id]
@@ -404,6 +440,30 @@
 (defmethod sql-jdbc.sync/active-tables :grist
   [& args]
   (apply sql-jdbc.sync/post-filtered-active-tables args))
+
+;;; ------------------------------------------------ Time zone ---------------------------------------------------
+
+;; Grist stores a DateTime as Unix seconds (UTC). SQLite's `datetime(x, 'unixepoch')` gives UTC wall time, and
+;; Metabase cannot shift SQLite results to its report time zone, so 20:00 in Paris showed as 19:00. DateTime columns
+;; are converted to the server's time zone instead (the `TZ` environment variable of the Metabase container). Date
+;; columns hold midnight UTC and must not be shifted. Both use the same coercion, and the SQL processor does not
+;; tell `unix-timestamp->honeysql` which column it converts, hence the dynamic var.
+
+(def ^:private ^:dynamic *datetime-column?* false)
+
+(defmethod sql.qp/->honeysql [:grist :field]
+  [driver [_field _options id-or-name :as clause]]
+  (let [database-type (when (integer? id-or-name)
+                        (:database-type (driver-api/field (driver-api/metadata-provider) id-or-name)))]
+    (binding [*datetime-column?* (boolean (some-> database-type str (str/starts-with? "DateTime")))]
+      ((get-method sql.qp/->honeysql [:sqlite :field]) driver clause))))
+
+(defmethod sql.qp/unix-timestamp->honeysql [:grist :seconds]
+  [_driver _precision expr]
+  (-> (if *datetime-column?*
+        [:datetime expr (h2x/literal "unixepoch") (h2x/literal "localtime")]
+        [:datetime expr (h2x/literal "unixepoch")])
+      (h2x/with-database-type-info "datetime")))
 
 ;;; --------------------------------------------- Reading results ------------------------------------------------
 
