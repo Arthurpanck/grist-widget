@@ -12,7 +12,7 @@ manifestes OpenShift et le bilan des tests (Grist `latest` et Metabase v0.65.7.3
 |---|---|
 | Existe-t-il un connecteur open source Grist ↔ Metabase ? | **Non.** Rien sur GitHub. Le forum Grist conseille de pointer le pilote SQLite de Metabase sur le fichier `.grist`. |
 | Est-ce que le pilote SQLite natif de Metabase marche sur un `.grist` ? | **Ça se connecte en 5 minutes, mais ce n'est pas exploitable en prod** (voir plus bas). |
-| Faut-il beaucoup de code pour bien le faire ? | **Non** : environ 450 lignes de Clojure pour le pilote, sans aucune chaîne de build (le `.jar` n'est qu'un zip du source), et environ 450 lignes de Python pour le service de publication. |
+| Faut-il beaucoup de code pour bien le faire ? | **Non** : environ 500 lignes de Clojure pour le pilote, sans aucune chaîne de build (le `.jar` n'est qu'un zip du source), et environ 650 lignes de Python pour le service de publication. |
 | Un utilisateur non admin peut-il exploiter ses documents Grist dans Metabase ? | **Oui, sans rien faire** : le service publie chaque document de l'espace d'équipe pour ses propriétaires Grist (§3). Metabase open source ne permet pas à un non-admin d'ajouter lui-même une source. |
 | Difficulté en prod sur OpenShift | **Moyenne** : rien de bloquant, mais un pilote communautaire à maintenir au rythme de Metabase et un petit service de plus à exploiter. |
 
