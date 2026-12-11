@@ -114,8 +114,12 @@ Autres comportements :
 - une base n'est créée que lorsqu'un propriétaire du document a un compte Metabase (première connexion faite) ;
 - le nom de la base suit le nom du document et du dossier ;
 - les libellés de colonnes Grist (« Date de commande ») deviennent les noms d'affichage Metabase ;
-- Metabase relit la structure de chaque base une fois par nuit ; quand un document est modifié, le service demande
-  une relecture, au plus une par document toutes les `SCHEMA_SYNC_MIN_SECONDS` (300) ;
+- Metabase relit la structure de chaque base une fois par jour, à une heure répartie selon le document ; quand un
+  document est modifié, le service demande une relecture, au plus une par document toutes les
+  `SCHEMA_SYNC_MIN_SECONDS` (300) et cinq par passage ;
+- au plus 20 bases sont créées par passage, pour qu'un passage reste court et qu'un retrait n'attende jamais
+  longtemps ;
+- les groupes créés par le service n'ont aucun droit sur les bases ajoutées à la main par un administrateur ;
 - `OWNERS=direct` limite la publication aux propriétaires nommés sur le document, sans les propriétaires de
   l'équipe ou du dossier ;
 - `/healthz` et `/status` exposent l'état du dernier passage.
@@ -214,7 +218,7 @@ mais ses requêtes échouent (voir plus bas).
 
 **Autres vérifications faites à la main :**
 
-- Propriétaires lus dans PostgreSQL contre réponse de Grist : 12 documents, 0 écart (`tests/owners_test.py`).
+- Propriétaires lus dans PostgreSQL contre réponse de Grist : 16 documents, 0 écart (`tests/owners_test.py`).
 - Document rendu privé, repartagé au compte lecteur, propriétaire ajouté puis rétrogradé, renommé, mis à la
   corbeille : chaque changement appliqué au passage suivant.
 - Règle d'accès restrictive ajoutée sur un document publié : Metabase répond « Grist a répondu 403 » à
@@ -231,6 +235,22 @@ mais ses requêtes échouent (voir plus bas).
 - Suppression des bases inaccessibles à l'échéance (`ORPHAN_DELETE_AFTER_DAYS=0`) : 6 bases et leurs groupes
   supprimés, rien d'autre touché. Deux exemplaires du service tournaient en même temps pendant cet essai.
 - Base ajoutée à la main par un administrateur : les groupes créés par le service n'y ont aucun droit.
+
+**Charge** (`tests/load_test.py`) :
+
+| Mesure | Résultat |
+|---|---|
+| 100 documents créés en 66 s par un utilisateur | Tous publiés et interrogeables 180 s après la première création, 0 erreur |
+| Durée d'un passage sans changement, 119 puis 164 bases | 2 à 3 s |
+| Graphe de permissions Metabase à 122 groupes | 0,6 Mo, lu en 0,4 s |
+| 100 puis 45 documents supprimés d'un coup | Tous les accès retirés au passage suivant (45 groupes vidés en 4 s) |
+| Mémoire du service | 27 Mo |
+| Mémoire de Grist quand Metabase relit 119 bases en 28 s | **De 0,7 à 4,2 Go**, retour à la normale en 20 s : Grist ouvre chaque document téléchargé |
+
+Ce dernier point a conduit à répartir les relectures quotidiennes sur 24 heures et à plafonner les créations par
+passage. Trois défauts sont aussi sortis de ces essais et ont été corrigés : un passage pouvait créer 67 bases
+d'affilée et durer 92 s ; 94 relectures échouaient en rafale quand des documents étaient supprimés pendant un
+passage ; vider 100 groupes prenait 60 s (un appel par membre).
 - SQL natif (administrateur) sur une base publiée : `ATTACH`, extensions et écritures refusés.
 - Service lancé avec un UID arbitraire, système de fichiers en lecture seule, sans capacités : passage correct.
 - `scripts/smoke_test.py` sur la pile complète : 9 vérifications sur 9.
@@ -279,6 +299,10 @@ Ce qu'il faut savoir avant de décider :
     (`GRIST_URL_FOR_METABASE`) ou un service mesh si la politique de l'entreprise l'exige.
 13. **Côté Grist sur OpenShift, indépendamment du connecteur** : sous UID aléatoire, Grist exécute les formules
     sans sandbox. À traiter avec l'équipe plateforme.
+
+**Échelle.** Testé jusqu'à 164 documents publiés. Au-delà de quelques centaines, deux points sont à mesurer avant
+de généraliser : la mémoire de Grist (comptez environ 35 Mo par document ouvert au même moment, y compris lors des
+relectures de Metabase) et le graphe de permissions de Metabase, qui grandit comme le carré du nombre de documents.
 
 **Non testé :**
 

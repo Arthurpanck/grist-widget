@@ -52,7 +52,6 @@ import hashlib
 import json
 import logging
 import os
-import random
 import re
 import signal
 import sys
@@ -257,12 +256,16 @@ def database_name(doc):
     return f"{doc['workspace']} / {doc['name']}"[:250]
 
 
-def night_schedules():
-    """Metabase re-reads each database once a night instead of every hour: each read downloads the document. The
-    service asks for a schema sync itself when a document was edited."""
-    hour = random.randint(0, 5)
-    return {"metadata_sync": {"schedule_type": "daily", "schedule_hour": hour, "schedule_minute": random.randint(0, 59)},
-            "cache_field_values": {"schedule_type": "daily", "schedule_hour": hour + 1, "schedule_minute": 0}}
+def daily_schedules(doc_id):
+    """Metabase re-reads each database once a day instead of every hour; the service asks for a schema sync itself
+    when a document was edited. Each read makes Grist open the document (tens of MB each while open), and Metabase
+    starts daily jobs on the hour: the documents are spread over the 24 hours, by document id."""
+    hour = int(hashlib.sha256(doc_id.encode()).hexdigest()[:8], 16) % 24
+    return {"metadata_sync": {"schedule_type": "daily", "schedule_hour": hour, "schedule_minute": 0},
+            "cache_field_values": {"schedule_type": "daily", "schedule_hour": (hour + 12) % 24, "schedule_minute": 0}}
+
+
+NEW_PER_PASS = 20  # databases created per pass at most
 
 
 class Reconciler:
@@ -327,7 +330,13 @@ class Reconciler:
         # 3. Revocations first: nobody keeps a database whose document they no longer own, or that became unreadable.
         for doc_id, group in doc_groups.items():
             wanted = members_wanted(doc_id) if doc_id in docs else set()
-            for user_id, membership_id in memberships.get(group["id"], {}).items():
+            current = memberships.get(group["id"], {})
+            if current and not wanted:
+                mb.write("PUT", f"/api/permissions/membership/{group['id']}/clear",
+                         what=f"- group {group['name']!r} emptied ({len(current)} members)")
+                summary["members_removed"] += len(current)
+                continue
+            for user_id, membership_id in current.items():
                 if user_id not in wanted:
                     mb.write("DELETE", f"/api/permissions/membership/{membership_id}",
                              what=f"- user {user_id} leaves group {group['name']!r}")
@@ -350,6 +359,8 @@ class Reconciler:
         for doc_id, doc in docs.items():
             if not members_wanted(doc_id):
                 continue
+            if summary["created"] >= NEW_PER_PASS and doc_id not in dbs:
+                continue  # the rest at the next pass: a pass stays short, so revocations are never held up for long
             try:
                 if doc_id not in doc_groups:
                     group = mb.write("POST", "/api/permissions/group", {"name": group_name(doc)},
@@ -361,7 +372,7 @@ class Reconciler:
                     db = mb.write("POST", "/api/database", {
                         "engine": "grist", "name": database_name(doc),
                         "details": self.details(doc_id, hold=True),
-                        "schedules": night_schedules(),
+                        "schedules": daily_schedules(doc_id),
                     }, what=f"+ database {database_name(doc)!r} ({doc_id})")
                     if db:
                         dbs[doc_id] = db
@@ -558,9 +569,14 @@ class Reconciler:
                 self.seen_update[doc_id] = doc["updated_at"]
         if (edited and self.sync_budget > 0
                 and now - self.synced_at.get(doc_id, 0) >= self.cfg.schema_sync_min):
-            mb.write("POST", f"/api/database/{db['id']}/sync_schema", what=f"~ sync of database {db['id']} (edited)")
             self.sync_budget -= 1
-            self.seen_update[doc_id] = doc["updated_at"]
+            try:
+                mb.write("POST", f"/api/database/{db['id']}/sync_schema",
+                         what=f"~ sync of database {db['id']} (edited)")
+                self.seen_update[doc_id] = doc["updated_at"]
+            except HttpError as e:
+                # Typically the document was deleted or closed to the reader since this pass listed it.
+                log.warning("schema sync of %r (%s) refused, retried later: %s", doc["name"], doc_id, e)
             self.synced_at[doc_id] = now
             self.labels_pending.add(db["id"])
         elif db["id"] in self.labels_pending and now - self.synced_at.get(doc_id, 0) >= 20:
