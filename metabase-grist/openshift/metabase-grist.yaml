@@ -148,7 +148,8 @@ spec:
             - {name: GRIST_ORG, value: "equipe"}
             - {name: METABASE_URL, value: "http://metabase:3000"}
             - {name: SYNC_INTERVAL_SECONDS, value: "60"}
-            - {name: REFRESH_SECONDS, value: "300"}
+            # how often the driver asks Grist whether a queried document changed (it downloads it only then)
+            - {name: REFRESH_SECONDS, value: "30"}
             # "effective": direct owners and team/workspace owners; "direct": owners named on the document only
             - {name: OWNERS, value: "effective"}
             - name: GRIST_API_KEY

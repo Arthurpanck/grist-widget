@@ -33,6 +33,9 @@ tests/cluster/up.sh
 . tests/cluster/env.sh && python3 tests/cluster/bootstrap.py
 ```
 
+Dans un bac à sable imbriqué où les pods échouent avec « can't get final child's PID from pipe » (l'hôte interdit
+d'abaisser `oom_score_adj`), lancez `K3S_NO_OOM_SCORE_ADJ=1 tests/cluster/up.sh`.
+
 `bootstrap.py` fait ce qu'un administrateur fait à la main sur la cible : première connexion du compte de service
 `svc-metabase` à Grist, rôle Propriétaire de l'équipe, clé API ; rôle PostgreSQL en lecture seule ; premier
 administrateur Metabase, connexion LDAP, clé API ; secret `metabase-grist` complété.

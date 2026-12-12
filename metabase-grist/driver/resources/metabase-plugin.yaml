@@ -33,8 +33,10 @@ driver:
       - name: refresh-seconds
         display-name: Fraîcheur de l'instantané (secondes)
         type: integer
-        default: 60
-        placeholder: 60
+        default: 30
+        placeholder: 30
+        helper-text: >-
+          Passé ce délai, le pilote demande à Grist si le document a changé et ne le retélécharge que dans ce cas.
       - advanced-options-start
       - default-advanced-options
 init:

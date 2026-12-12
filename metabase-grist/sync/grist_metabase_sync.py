@@ -28,7 +28,7 @@ Environment (all required unless a default is given):
   METABASE_URL               e.g. http://metabase:3000
   METABASE_API_KEY           a Metabase API key of the Administrators group
   SYNC_INTERVAL_SECONDS      pause between passes (default 60)
-  REFRESH_SECONDS            freshness of the driver's snapshots (default 60)
+  REFRESH_SECONDS            how often the driver asks Grist whether a queried document changed (default 30)
   OWNERS                     "effective" (default): direct owners and those who inherit ownership from the
                              workspace or the team; "direct": only owners named on the document itself
   ALLOW_NATIVE_SQL           "true" to let owners write SQL on their documents (default: query builder only)
@@ -40,7 +40,11 @@ Environment (all required unless a default is given):
                              "untouched": leave collection permissions alone.
   ORPHAN_DELETE_AFTER_DAYS   delete the Metabase database of a document unreadable for this long (default 30;
                              -1: never). Deleting a database deletes the questions built on it.
-  SCHEMA_SYNC_MIN_SECONDS    at most one Metabase schema sync per edited document in this time (default 300)
+  DATABASE_NAME              name of a document's database in Metabase, from {workspace} and {document}
+                             (default "{workspace} / {document}"; for example "Grist · {document}")
+  DATABASE_DESCRIPTION       its description in Metabase, from the same two fields (default: a sentence in French
+                             saying that it is a Grist document, shown to its Grist owners)
+  SCHEMA_SYNC_MIN_SECONDS    at most one Metabase schema sync per edited document in this time (default 60)
   PORT                       health endpoint: /healthz, /status (default 8080; 0 to disable)
   DRY_RUN                    "true": log what would change, change nothing
 
@@ -107,7 +111,7 @@ class Config:
         self.metabase_url = env["METABASE_URL"].rstrip("/")
         self.metabase_key = env["METABASE_API_KEY"].strip()
         self.interval = int(env.get("SYNC_INTERVAL_SECONDS", "60"))
-        self.refresh = int(env.get("REFRESH_SECONDS", "60"))
+        self.refresh = int(env.get("REFRESH_SECONDS", "30"))
         self.owners = env.get("OWNERS", "effective").strip().lower()
         if self.owners not in ("effective", "direct"):
             raise SystemExit("OWNERS must be 'effective' or 'direct'")
@@ -116,9 +120,23 @@ class Config:
         if self.shared_collections not in ("closed", "untouched"):
             raise SystemExit("SHARED_COLLECTIONS must be 'closed' or 'untouched'")
         self.orphan_days = int(env.get("ORPHAN_DELETE_AFTER_DAYS", "30"))
-        self.schema_sync_min = int(env.get("SCHEMA_SYNC_MIN_SECONDS", "300"))
+        self.schema_sync_min = int(env.get("SCHEMA_SYNC_MIN_SECONDS", "60"))
         self.port = int(env.get("PORT", "8080"))
         self.dry_run = flag("DRY_RUN")
+        global NAME_FORMAT, DESCRIPTION_FORMAT
+        for setting in ("DATABASE_NAME", "DATABASE_DESCRIPTION"):
+            text = env.get(setting, "").strip()
+            if text:
+                try:
+                    text.format(workspace="w", document="d")
+                except (KeyError, IndexError, ValueError):
+                    raise SystemExit(f"{setting} may only use {{workspace}} and {{document}}")
+                if setting == "DATABASE_NAME":
+                    if "{document}" not in text:
+                        raise SystemExit("DATABASE_NAME must contain {document}")
+                    NAME_FORMAT = text
+                else:
+                    DESCRIPTION_FORMAT = text
 
 
 class HttpError(Exception):
@@ -271,8 +289,17 @@ def group_name(doc):
     return f"{GROUP_PREFIX}{doc['name'][:120]} [{doc['id']}]"
 
 
+NAME_FORMAT = "{workspace} / {document}"
+DESCRIPTION_FORMAT = ("Document Grist « {document} » (dossier « {workspace} »). Visible ici par ses propriétaires "
+                      "Grist : pour y donner accès, ajoutez la personne comme propriétaire du document dans Grist.")
+
+
 def database_name(doc):
-    return f"{doc['workspace']} / {doc['name']}"[:250]
+    return NAME_FORMAT.format(workspace=doc["workspace"], document=doc["name"])[:250]
+
+
+def database_description(doc):
+    return DESCRIPTION_FORMAT.format(workspace=doc["workspace"], document=doc["name"])[:1000]
 
 
 def daily_schedules(doc_id):
@@ -394,7 +421,7 @@ class Reconciler:
                         groups.append(group)
                 if doc_id not in dbs and self.retry_after.get(doc_id, 0) <= now:
                     db = mb.write("POST", "/api/database", {
-                        "engine": "grist", "name": database_name(doc),
+                        "engine": "grist", "name": database_name(doc), "description": database_description(doc),
                         "details": self.details(doc_id, hold=True),
                         "schedules": daily_schedules(doc_id),
                     }, what=f"+ database {database_name(doc)!r} ({doc_id})")
@@ -576,6 +603,9 @@ class Reconciler:
         if db["name"] != database_name(doc):
             mb.write("PUT", f"/api/database/{db['id']}", {"name": database_name(doc)},
                      what=f"~ database {db['id']} renamed {database_name(doc)!r}")
+        if (db.get("description") or "") != database_description(doc):
+            mb.write("PUT", f"/api/database/{db['id']}", {"description": database_description(doc)},
+                     what=f"~ database {db['id']}: description updated")
         if group and group["name"] != group_name(doc):
             mb.write("PUT", f"/api/permissions/group/{group['id']}", {"name": group_name(doc)},
                      what=f"~ group {group['id']} renamed {group_name(doc)!r}")

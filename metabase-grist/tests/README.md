@@ -70,6 +70,6 @@ Le compte de service est `metabase-service@example.com` (propriétaire de l'équ
 
 Toutes les `SYNC_INTERVAL_SECONDS` (15 s sur ce banc), le service aligne Metabase sur Grist :
 `lab.py sync-status` montre son dernier passage. Un document créé, partagé ou retiré dans Grist est donc reflété
-dans Metabase au passage suivant ; les données elles-mêmes sont relues au plus toutes les `REFRESH_SECONDS` (60 s).
+dans Metabase au passage suivant ; les données elles-mêmes sont relues quand le document a changé (vérifié au plus toutes les `REFRESH_SECONDS`, 30 s).
 
 `python3 tests/invariants.py --wait 90` rejoue le contrôle complet pour tous les utilisateurs du banc.

@@ -80,9 +80,14 @@ try:
     check("native SQL reads Grist dates", str(native[0][0]).startswith(("2025", "2026")), native)
 
     grist("PATCH", f"/api/docs/{doc}/tables/Clients/records", {"records": [{"id": 1, "fields": {"Nom": "changed"}}]})
-    time.sleep(6)
-    nom = run({"type": "native", "native": {"query": "select Nom from Clients where id = 1"}})[0][0]
-    check("snapshot refreshed after refresh-seconds", nom == "changed", nom)
+    # Grist publishes a document's last-modified time within about 30 s; the driver refreshes when it moves
+    started = time.time()
+    while True:
+        nom = run({"type": "native", "native": {"query": "select Nom from Clients where id = 1"}})[0][0]
+        if nom == "changed" or time.time() - started > 90:
+            break
+        time.sleep(3)
+    check(f"an edit in Grist reaches Metabase ({time.time() - started:.0f} s)", nom == "changed", nom)
 
     long_query = threading.Thread(target=run, args=({"type": "native", "native": {"query":
         "with recursive r(x) as (select 1 union all select x + 1 from r where x < 20000000) select count(*) from r"}},))

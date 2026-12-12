@@ -405,6 +405,21 @@
 
 (defonce ^:private refreshed-at (atom {}))
 
+;; snapshot path -> {:version <Grist's updatedAt when the snapshot was downloaded>, :at <download time, ms>}
+(defonce ^:private downloads (atom {}))
+
+(def ^:private max-unchecked-age-ms
+  "A snapshot is downloaded again after an hour even when Grist says the document has not changed."
+  3600000)
+
+(defn- document-version
+  "Grist's last-modified time of the document (it follows an edit within about 30 seconds), or nil when unknown.
+  One light call that does not make Grist open the document."
+  [src]
+  (try
+    (not-empty (get (api-json src "") "updatedAt"))
+    (catch Throwable _ nil)))
+
 (def ^:private empty-snapshot-name "grist-hold-empty.grist")
 
 (defonce ^:private purged-at (atom 0))
@@ -428,6 +443,7 @@
                            (< (get @refreshed-at (.getPath f) 0) cutoff))]
           (when (.delete f)
             (swap! refreshed-at dissoc (.getPath f))
+            (swap! downloads dissoc (.getPath f))
             (log/infof "Grist snapshot purged: %s" (.getPath f))))))))
 
 (defn- fetch-snapshot! [src ^File target]
@@ -468,12 +484,13 @@
     (.getPath f)))
 
 (defn- ensure-snapshot!
-  "Path of an up-to-date snapshot of the document `details` describe, refreshing it when older than
-  `refresh-seconds`. If a refresh fails while a previous snapshot exists, keeps serving the previous one."
+  "Path of an up-to-date snapshot of the document `details` describe. A snapshot older than `refresh-seconds` is
+  checked against Grist and downloaded again only when the document has changed since. If a refresh fails while a
+  previous snapshot exists, keeps serving the previous one."
   ^String [details]
   (let [src     (source details)
         target  (snapshot-file src)
-        ttl-ms  (* 1000 (max 0 (or (some-> (:refresh-seconds details) str str/trim not-empty parse-long) 60)))
+        ttl-ms  (* 1000 (max 0 (or (some-> (:refresh-seconds details) str str/trim not-empty parse-long) 30)))
         k       (.getPath target)
         fresh?  #(and (.exists target)
                       (< (- (System/currentTimeMillis) (get @refreshed-at k 0)) ttl-ms))]
@@ -481,17 +498,27 @@
       (locking (.intern k)
         (when-not (fresh?)
           (try
-            (fetch-snapshot! src target)
-            (swap! refreshed-at assoc k (System/currentTimeMillis))
-            (log/infof "Grist snapshot refreshed: %s -> %s" (:doc-id src) k)
-            (try (purge-stale-snapshots!)
-                 (catch Throwable e (log/warn e "Grist snapshot purge failed")))
+            (let [version (document-version src)
+                  now     (System/currentTimeMillis)
+                  last    (get @downloads k)]
+              ;; with access rules applied, what the account sees can change without the document changing
+              (if (and version last (.exists target) (= :api (:kind src))
+                       (= version (:version last))
+                       (< (- now (:at last)) max-unchecked-age-ms))
+                (swap! refreshed-at assoc k now)
+                (do (fetch-snapshot! src target)
+                    (swap! downloads assoc k {:version version, :at now})
+                    (swap! refreshed-at assoc k (System/currentTimeMillis))
+                    (log/infof "Grist snapshot refreshed: %s -> %s" (:doc-id src) k)
+                    (try (purge-stale-snapshots!)
+                         (catch Throwable e (log/warn e "Grist snapshot purge failed"))))))
             (catch Throwable e
               (cond
                 ;; access revoked or key invalid: fail closed, never keep serving data the key may no longer see
                 (#{401 403 404} (:grist-status (ex-data e)))
                 (do (.delete target)
                     (swap! refreshed-at dissoc k)
+                    (swap! downloads dissoc k)
                     (throw e))
 
                 ;; Grist unreachable or failing: keep serving the previous snapshot
@@ -572,6 +599,13 @@
 
 (defmethod driver/describe-database* :grist
   [driver database]
+  ;; A schema sync starts here. Ask Grist now whether the document changed, whatever the snapshot's age: a table
+  ;; or column added a moment ago must not be missed because the snapshot was checked just before.
+  (try
+    (let [details (database-details database)]
+      (when-not (held? details)
+        (swap! refreshed-at dissoc (.getPath (snapshot-file (source details))))))
+    (catch Throwable _ nil))
   {:tables (set (for [{:keys [table_id]} (query driver database "SELECT tableId AS table_id FROM _grist_Tables")]
                   {:name table_id, :schema nil, :description nil}))})
 

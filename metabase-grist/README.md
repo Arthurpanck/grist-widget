@@ -35,8 +35,11 @@ Metabase et d'ajouter une base « SQLite » qui pointe sur le fichier. Testé, �
 
 Il s'agit d'un pilote Metabase qui hérite du pilote SQLite intégré (`driver/src/metabase/driver/grist.clj`) :
 
-- **Il ne lit jamais le document vivant.** Il travaille sur un instantané local, rafraîchi au plus toutes les
-  `refresh-seconds` secondes, obtenu de l'une de deux façons :
+- **Il ne lit jamais le document vivant.** Il travaille sur un instantané local. Quand une requête arrive et que
+  la dernière vérification date de plus de `refresh-seconds` (30 s), le pilote demande à Grist la date de dernière
+  modification du document (un appel léger, qui n'ouvre pas le document) et ne retélécharge que si elle a changé.
+  Un document que personne ne modifie n'est donc pas retéléchargé, sauf une fois par heure par précaution.
+  L'instantané est obtenu de l'une de deux façons :
   - **Mode API** (par défaut) : `GET /api/docs/:docId/download?nohistory=true` avec la clé API d'un compte
     Grist. Il n'y a aucun volume partagé, cela fonctionne avec le stockage S3 de Grist et cela traverse le réseau
     du cluster.
@@ -89,7 +92,8 @@ mais l'usage normal passe par le service de publication du §3.
   (`datetime-diff`).
 - Chiffre d'affaires par segment client et par produit, par jointure implicite via les références.
 - Le SQL natif renvoie de vraies dates.
-- Fraîcheur : une modification dans Grist est visible dans Metabase après `refresh-seconds`.
+- Fraîcheur : une modification dans Grist est visible dans Metabase en moins d'une minute (33 s mesurées), et
+  un document inchangé interrogé pendant 2 minutes n'est pas retéléchargé.
 - Une requête Metabase de 6 s n'empêche plus les écritures Grist (aucun `SQLITE_BUSY`).
 - Les ajouts de colonnes remontent à la synchronisation suivante.
 - Une `DateTime` de 20:00 à Paris s'affiche 20:00 (et non 19:00 UTC) ; les colonnes `Date` ne sont pas décalées.
@@ -137,7 +141,10 @@ Autres comportements :
   administrateur règle ensuite à la main dans Metabase est conservé ;
 - Metabase relit la structure de chaque base une fois par jour, à une heure répartie selon le document ; quand un
   document est modifié, le service demande une relecture, au plus une par document toutes les
-  `SCHEMA_SYNC_MIN_SECONDS` (300) et cinq par passage ;
+  `SCHEMA_SYNC_MIN_SECONDS` (60) et cinq par passage ;
+- `DATABASE_NAME` change le nom des bases (par défaut `{workspace} / {document}`, par exemple
+  `Grist · {document}`) ; chaque base porte une description qui dit que c'est un document Grist, visible par ses
+  propriétaires ;
 - au plus 20 bases sont créées par passage, pour qu'un passage reste court et qu'un retrait n'attende jamais
   longtemps ;
 - les groupes créés par le service n'ont aucun droit sur les bases ajoutées à la main par un administrateur ;
@@ -207,6 +214,15 @@ indiquer à Metabase le seul Grist autorisé (`MB_GRIST_ALLOWED_URLS`) ; créer 
 rôle PostgreSQL (`sync/grist-db-role.sql`) ; créer une clé API Metabase du groupe Administrateurs ; ranger ces trois
 secrets dans le Secret `metabase-grist`.
 
+Deux réglages rendent Metabase plus lisible pour les utilisateurs (constatés lors des essais du §6) :
+
+- *Admin → Paramètres → Localisation* : format de date « 15 décembre, 2025 », heure sur 24 h, séparateurs de
+  nombres français. Par défaut Metabase affiche « décembre 15, 2025, 8:00 PM », même en français ;
+- prévenir les utilisateurs de la règle de publication, que Metabase n'explique nulle part : « Vous trouvez dans
+  Metabase, menu *Données → Bases de données*, les documents Grist dont vous êtes **propriétaire**. Pour qu'un
+  collègue voie un document, ajoutez-le comme propriétaire dans Grist. Un nouveau document apparaît en une
+  minute environ. »
+
 ## 6. Essais du service
 
 Banc local : Grist (espace d'équipe, base PostgreSQL), Metabase v0.65.7.3, le service en conteneur avec un passage
@@ -234,7 +250,8 @@ mais ses requêtes échouent (voir plus bas).
 | Constat | Correction | Vérifié |
 |---|---|---|
 | Une question enregistrée dans une collection partagée montre ses lignes à des non-propriétaires (Metabase ne vérifie que le droit sur la collection) | Le service retire au groupe « Tous les utilisateurs » l'accès aux collections partagées | Les deux attaquants reçoivent 403 sur les questions et voient une collection racine vide |
-| Une table ou une colonne ajoutée dans Grist n'apparaît pas avant la nuit | Le service demande une relecture quand le document a changé, y compris après son propre redémarrage | Table visible en 2 à 3 min |
+| Une table ou une colonne ajoutée dans Grist n'apparaît pas avant la nuit | Le service demande une relecture quand le document a changé, y compris après son propre redémarrage ; le pilote revérifie alors le document, quel que soit l'âge de sa copie | Colonne visible en 90 s sur le cluster d'essai |
+| Avec une copie relue toutes les 5 min, une modification mettait jusqu'à 281 s à apparaître, et une nouvelle colonne plus de 5 min | Le pilote demande à Grist si le document a changé avant de le retélécharger, ce qui permet de vérifier toutes les 30 s | 28 à 51 s pour une valeur (4 essais) |
 | Une `DateTime` de 20:00 (Paris) s'affichait 19:00 | Conversion dans le fuseau de la colonne Grist | 20:00 affiché, regroupement par heure juste |
 | Créer une base « en attente » faisait échouer l'appel Metabase alors que la base était créée | Le pilote sert un document vide pendant l'attente | Création, fermeture, libération en un passage |
 
@@ -288,6 +305,53 @@ passage ; vider 100 groupes prenait 60 s (un appel par membre).
   *Joindre des données* pré-remplit la condition dans les deux sens.
 - Mode « règles Grist » avec la clé d'un éditeur bridé : la table et la colonne cachées sont absentes, la référence
   vers la table cachée reste un simple nombre, le reste est identique.
+
+### Essai sur un cluster avec annuaire LDAP
+
+Le banc de [tests/cluster](tests/cluster/README.md) est un Kubernetes à un nœud (k3s) avec un annuaire OpenLDAP.
+Grist s'y connecte par OpenID Connect (Dex, branché sur l'annuaire), Metabase par sa connexion LDAP.
+`openshift/metabase-grist.yaml` y est appliqué tel quel, sauf la `Route` (remplacée par un `Ingress`) et le nom de
+l'image du service. **Ce n'est pas un OpenShift** : ni SCC, ni `Route`, ni construction d'image dans le cluster ;
+l'image UBI du service n'a pas été construite.
+
+| Vérification | Résultat |
+|---|---|
+| Pods sous la politique `restricted` et un UID arbitraire (1000680000), comme la SCC `restricted-v2` | Metabase, le service et Grist démarrent ; l'initContainer installe le pilote |
+| Sans UID imposé (Kubernetes nu) | Le pod Metabase est refusé (`runAsNonRoot` et image qui démarre en root). Sur OpenShift, la SCC attribue l'UID |
+| `NetworkPolicy` du manifeste | Metabase → Grist et sa propre base : ouvert. Metabase → base de Grist : bloqué. Service → base de Metabase : bloqué. Grist → Metabase : bloqué. Autre espace de noms → tout : bloqué |
+| Comptes de l'annuaire | Même identifiant dans Grist et Metabase ; le compte Metabase est créé à la première connexion et reçoit ses bases au passage suivant |
+| `tests/import_test.py` avec un utilisateur de l'annuaire | 29 sur 29 |
+| `tests/invariants.py` | 3 utilisateurs × 5 documents : cohérent |
+| Délais mesurés | Nouveau document utilisable dans Metabase : 44 et 56 s. Valeur modifiée : 28 à 51 s. Nouvelle colonne : 90 s |
+| Premier passage du service après son démarrage | Refusé au réseau une fois (règles pas encore appliquées au nouveau pod), réussi au passage suivant |
+
+Trois agents Haiku ont ensuite joué des utilisateurs ordinaires, uniquement par le navigateur
+(`tests/cluster/ui.js`, 70 à 90 gestes chacun) : une chargée d'études sur « Suivi des ventes » (400 commandes), un
+responsable formation sur « Plan de formation 2026 », une nouvelle arrivée sans document.
+
+| Ce qu'ils ont réussi sans aide | |
+|---|---|
+| Connexion aux deux outils avec l'identifiant de l'annuaire | Au premier essai, les trois |
+| Retrouver son document dans Metabase | Oui, par *Données → Bases de données* |
+| Colonnes lisibles, client et produit affichés par leur nom | Oui |
+| Commandes par statut, montant par mois, par segment de client, par produit | Oui, totaux cohérents entre eux (6 781 500) |
+| Coût des formations réalisées par service de l'agent (colonne d'une table liée) | Oui : chercher « Service » propose *Agent → Service* |
+| Un document créé à la main dans Grist, puis un graphique dans Metabase | Oui : base présente à sa première vérification (environ 3 min après), types reconnus, total juste |
+| Le document d'une collègue | Invisible, y compris par la recherche |
+
+| Ce qui les a gênés | Origine | Suite donnée |
+|---|---|---|
+| Rien dans Metabase n'explique où sont les documents Grist ni pourquoi celui d'une collègue, qu'on ouvre pourtant dans Grist, n'y est pas | Règle de publication (propriétaires seulement) | Description sur chaque base ; message type à diffuser (§5) |
+| « Home / Suivi des ventes » : on ne sait pas ce qu'est « Home », ni que c'est Grist | Nom du dossier Grist | `DATABASE_NAME` |
+| Dates « décembre 15, 2025 », heures en AM/PM | Réglage Metabase | Format français (§5), appliqué par les scripts d'installation |
+| Une modification n'apparaissait qu'après 5 min au pire (mesuré ensuite : 281 s) | Copie relue toutes les 5 min | Détection de changement : 28 à 51 s |
+| Seule la collection personnelle est proposée pour enregistrer | `SHARED_COLLECTIONS=closed` | Choix à faire (§8, point 1) |
+| Regrouper par une colonne d'une table liée : il faut la chercher par son nom ; un regroupement mal choisi se retire difficilement ; une note de 1 à 5 est découpée en classes ; le sélecteur de dates n'a pas accepté une date de fin tapée au clavier | Éditeur de Metabase | Aucune : cela relève de la formation des utilisateurs |
+| Grist en anglais, page de connexion Dex en anglais | Banc d'essai | Aucune |
+
+Deux étapes n'ont pas été terminées par les agents et ont été refaites à la main : l'étape *Joindre des données*
+(condition pré-remplie, vue dans le navigateur) et l'ajout d'une colonne (visible en 90 s). Un agent a affirmé que
+le montant calculé ne suivait pas la quantité modifiée : c'est faux, Grist et Metabase affichaient la même valeur.
 
 ## 7. Sécurité
 

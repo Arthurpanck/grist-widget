@@ -76,6 +76,11 @@ def main():
         "ldap-attribute-email": "mail", "ldap-attribute-firstname": "givenName", "ldap-attribute-lastname": "sn"})
     assert status in (200, 204), (status, r)
     print("Metabase: LDAP login enabled")
+    # French formats (Admin > Settings > Localization): "15 décembre, 2025", 20:00, 6 781 500,5
+    status, r = mb("PUT", "/api/setting/custom-formatting", {"value": {
+        "type/Temporal": {"date_style": "D MMMM, YYYY", "date_abbreviate": False, "time_style": "HH:mm"},
+        "type/Number": {"number_separators": ", "}}})
+    assert status in (200, 204), (status, r)
     status, groups = mb("GET", "/api/permissions/group")
     admins = next(g["id"] for g in groups if g.get("magic_group_type") == "admin" or g["name"].startswith("Admin"))
     for old in mb("GET", "/api/api-key")[1]:

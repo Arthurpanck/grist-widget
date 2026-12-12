@@ -5,6 +5,8 @@
 #   tests/cluster/up.sh            then:  . tests/cluster/env.sh && python3 tests/cluster/bootstrap.py
 #   tests/cluster/up.sh down       removes the cluster
 #
+# K3S_NO_OOM_SCORE_ADJ=1 is for nested sandboxes only (see below); SYNC_IMAGE_PREBUILT=1 reuses an existing
+# grist-metabase-sync:dev image instead of building it.
 # Needs Docker, the driver jar (driver/build.sh) and "172.30.0.10 grist.lab.test metabase.lab.test dex.lab.test"
 # in /etc/hosts. Images come from Docker Hub, or from IMAGE_MIRROR (for example IMAGE_MIRROR=mirror.gcr.io/).
 # The node gets its images from the local Docker, so the cluster itself needs no registry access.
@@ -34,7 +36,9 @@ docker network inspect k3snet >/dev/null 2>&1 || docker network create --subnet 
 docker run -d --name k3s --privileged --network k3snet --ip 172.30.0.10 --hostname k3s \
   --tmpfs /run --tmpfs /var/run -v k3s-data:/var/lib/rancher/k3s "$MIRROR$K3S" server --disable=metrics-server >/dev/null
 
-if [ -n "$K3S_KEEP_OOM_SCORE" ]; then
+until docker exec k3s ctr version >/dev/null 2>&1; do sleep 1; done
+
+if [ -n "$K3S_NO_OOM_SCORE_ADJ" ]; then
   # Only where the host forbids lowering oom_score_adj (nested sandboxes): pods then fail with "can't get final
   # child's PID from pipe". Kubernetes asks for it on every pod; this drops the request. Not for a real cluster.
   docker exec k3s sh -c 'mv /bin/runc /bin/runc.real && printf "#!/bin/sh\nfor a in \"\$@\"; do case \"\$prev\" in --bundle) sed -i -E \"s/\\\\\"oomScoreAdj\\\\\":-[0-9]+/\\\\\"oomScoreAdj\\\\\":0/\" \"\$a/config.json\";; esac; prev=\"\$a\"; done\nexec /bin/runc.real \"\$@\"\n" > /bin/runc && chmod +x /bin/runc'
@@ -47,7 +51,8 @@ for image in rancher/mirrored-pause:3.6 rancher/mirrored-coredns-coredns:1.12.0 
   load "$image"
 done
 load metabase/metabase:v0.65.7.3
-docker build -q -t grist-metabase-sync:dev sync >/dev/null && load grist-metabase-sync:dev grist-metabase-sync:dev
+[ -n "$SYNC_IMAGE_PREBUILT" ] || docker build -q -t grist-metabase-sync:dev sync >/dev/null
+load grist-metabase-sync:dev grist-metabase-sync:dev
 
 until $K get nodes 2>/dev/null | grep -q " Ready"; do sleep 2; done
 # the ingress controller's namespace plays the OpenShift router's (see the NetworkPolicies of the manifest)
@@ -55,8 +60,15 @@ $K label ns kube-system network.openshift.io/policy-group=ingress --overwrite >/
 $K apply -f - < tests/cluster/annuaire.yaml >/dev/null
 $K apply -f - < tests/cluster/grist.yaml >/dev/null
 $K -n annuaire rollout status deploy/openldap --timeout=180s >/dev/null
-$K -n annuaire exec -i deploy/openldap -- ldapadd -x -H ldap://localhost -D cn=admin,dc=entreprise,dc=test \
-  -w annuaire-admin < tests/cluster/annuaire.ldif >/dev/null
+# the directory restarts once while it initialises: try until every entry is in
+tries=0
+until out=$($K -n annuaire exec -i deploy/openldap -- ldapadd -c -x -H ldap://localhost \
+              -D cn=admin,dc=entreprise,dc=test -w annuaire-admin < tests/cluster/annuaire.ldif 2>&1) \
+      || { echo "$out" | grep -q "Already exists" && ! echo "$out" | grep -q "contact LDAP"; }; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 60 ] || { echo "$out"; exit 1; }
+  sleep 2
+done
 
 # The integration, as on OpenShift: driver ConfigMap, Secret, then the manifest. Two differences: the Route is
 # replaced by an Ingress, and the UID that OpenShift assigns to the namespace is set by hand.

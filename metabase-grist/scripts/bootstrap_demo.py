@@ -119,6 +119,10 @@ def main():
         if db.get("is_sample"):
             mb("DELETE", f"/api/database/{db['id']}")
     print("Metabase: API key 'grist-metabase-sync' created (Administrators)")
+    # French formats (Admin > Settings > Localization): "15 décembre, 2025", 20:00, 6 781 500,5
+    mb("PUT", "/api/setting/custom-formatting", {"value": {
+        "type/Temporal": {"date_style": "D MMMM, YYYY", "date_abbreviate": False, "time_style": "HH:mm"},
+        "type/Number": {"number_separators": ", "}}})
 
     # 4. .env
     path = os.path.join(ROOT, ".env")
