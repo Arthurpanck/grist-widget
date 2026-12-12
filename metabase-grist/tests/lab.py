@@ -14,24 +14,35 @@ A user "alice" is alice@example.com in both applications, as with a shared direc
 
 Each call prints the HTTP status, then the response (JSON, cut at --max characters, default 6000).
 "admin" is the Grist team owner and the Metabase administrator.
+
+With LAB_LOGIN=ldap (the Kubernetes bench of tests/cluster, see its env.sh) users live in the LDAP directory:
+"alice" is alice@entreprise.test, logs in to Grist through OpenID Connect and to Metabase with her LDAP password.
 """
 import http.cookiejar
 import json
 import os
+import re
+import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-STATE = os.path.join(HERE, ".lab")
 E = os.environ
+LDAP = E.get("LAB_LOGIN") == "ldap"
+STATE = os.path.join(HERE, ".lab-cluster" if LDAP else ".lab")
 GRIST = E.get("GRIST_URL", "http://localhost:8484").rstrip("/")
 MB = E.get("METABASE_URL", "http://localhost:3000").rstrip("/")
 TEAM = E.get("GRIST_TEAM", "equipe")
 SYNC = E.get("SYNC_STATUS_URL", "http://localhost:8085/status")
 ADMIN_EMAIL = E.get("GRIST_DEFAULT_EMAIL", "admin@example.com")
 ADMIN_PASSWORD = E.get("METABASE_ADMIN_PASSWORD", "Metabase-Demo-2026!")
+DOMAIN = E.get("LAB_DOMAIN", "entreprise.test")
+LDAP_BASE = "dc=" + ",dc=".join(DOMAIN.split("."))
+LDAPADD = E.get("LAB_LDAPADD", "docker exec -i k3s kubectl -n annuaire exec -i deploy/openldap -- ldapadd -x "
+                "-H ldap://localhost -D cn=admin,%s -w annuaire-admin" % LDAP_BASE)
 
 
 def dotenv():
@@ -45,11 +56,20 @@ def dotenv():
     return env
 
 
+def uid(name):
+    """The directory login of a test user (LDAP bench)."""
+    return "admin.grist" if name == "admin" else name
+
+
 def email(name):
+    if LDAP:
+        return f"{uid(name)}@{DOMAIN}"
     return ADMIN_EMAIL if name == "admin" else f"{name}@example.com"
 
 
 def password(name):
+    if LDAP:
+        return {"admin": "Admin-Grist-2026", "svc-metabase": "Svc-Metabase-2026"}.get(name, f"Lab-{name}-2026")
     return ADMIN_PASSWORD if name == "admin" else f"Lab-{name}-2026!"
 
 
@@ -89,9 +109,31 @@ def grist_opener(name):
         status, profile = request(opener, "GET", f"{GRIST}/api/profile/user")
         if status == 200 and isinstance(profile, dict) and profile.get("email") == email(name):
             return opener
-    request(opener, "GET", f"{GRIST}/test/login?username={urllib.request.quote(email(name))}")
+    if LDAP:
+        oidc_login(opener, name)
+    else:
+        request(opener, "GET", f"{GRIST}/test/login?username={urllib.request.quote(email(name))}")
     jar.save(ignore_discard=True)
     return opener
+
+
+def oidc_login(opener, name):
+    """What the browser does: Grist sends the user to the login provider, whose form takes the LDAP password."""
+    with opener.open(f"{GRIST}/login", timeout=60) as resp:
+        form_url, html = resp.geturl(), resp.read().decode(errors="replace")
+    if "/auth/" not in form_url:
+        raise SystemExit(f"no login form for {name}: landed on {form_url}")
+    action = re.search(r'<form[^>]*action="([^"]+)"', html)
+    target = urllib.parse.urljoin(form_url, action.group(1).replace("&amp;", "&")) if action else form_url
+    data = urllib.parse.urlencode({"login": uid(name), "password": password(name)}).encode()
+    try:
+        with opener.open(urllib.request.Request(target, data=data), timeout=60) as resp:
+            resp.read()
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f"login refused for {uid(name)}: {e.code}")
+    status, profile = request(opener, "GET", f"{GRIST}/api/profile/user")
+    if status != 200 or not isinstance(profile, dict) or profile.get("email") != email(name):
+        raise SystemExit(f"Grist login failed for {uid(name)}: {status} {str(profile)[:200]}")
 
 
 def grist(name, method, path, body=None):
@@ -107,7 +149,9 @@ def mb_session(name):
         status, _ = request(anon, "GET", f"{MB}/api/user/current", headers={"X-Metabase-Session": session})
         if status == 200:
             return session
-    status, r = request(anon, "POST", f"{MB}/api/session", {"username": email(name), "password": password(name)})
+    status, r = request(anon, "POST", f"{MB}/api/session",
+                        {"username": "admin@" + DOMAIN if LDAP and name == "mb-admin" else uid(name) if LDAP else email(name),
+                         "password": ADMIN_PASSWORD if name == "mb-admin" else password(name)})
     if status != 200:
         raise SystemExit(f"Metabase login failed for {email(name)}: {status} {r}")
     open(path, "w").write(r["id"])
@@ -120,19 +164,31 @@ def mb(name, method, path, body=None):
 
 def mb_admin(method, path, body=None):
     """With the sync service's API key (Administrators)."""
-    return request(urllib.request.build_opener(), method, MB + path, body, {"x-api-key": dotenv()["METABASE_API_KEY"]})
+    key = E.get("METABASE_API_KEY") or dotenv()["METABASE_API_KEY"]
+    return request(urllib.request.build_opener(), method, MB + path, body, {"x-api-key": key})
 
 
 def adduser(name, role="editors"):
+    if LDAP:
+        first, _, last = name.partition(".")
+        entry = (f"dn: uid={name},ou=people,{LDAP_BASE}\nobjectClass: inetOrgPerson\nuid: {name}\n"
+                 f"cn: {first.capitalize()} {(last or 'Lab').capitalize()}\ngivenName: {first.capitalize()}\n"
+                 f"sn: {(last or 'Lab').capitalize()}\nmail: {email(name)}\nuserPassword: {password(name)}\n")
+        done = subprocess.run(LDAPADD.split(), input=entry, text=True, capture_output=True)
+        if done.returncode and "Already exists" not in done.stderr:
+            raise SystemExit(f"directory entry not created: {done.stderr[:300]}")
     grist_opener(name)  # first login creates the Grist account
     status, r = grist("admin", "PATCH", f"/api/orgs/{TEAM}/access",
                       {"delta": {"users": {email(name): None if role == "none" else role}}})
     if status != 200:
         raise SystemExit(f"Grist team role not set: {status} {r}")
-    status, r = mb_admin("POST", "/api/user", {"first_name": name.capitalize(), "last_name": "Lab",
-                                              "email": email(name), "password": password(name)})
-    if status != 200 and "already" not in json.dumps(r):
-        raise SystemExit(f"Metabase user not created: {status} {r}")
+    if LDAP:
+        mb_session(name)  # first LDAP login creates the Metabase account
+    else:
+        status, r = mb_admin("POST", "/api/user", {"first_name": name.capitalize(), "last_name": "Lab",
+                                                  "email": email(name), "password": password(name)})
+        if status != 200 and "already" not in json.dumps(r):
+            raise SystemExit(f"Metabase user not created: {status} {r}")
     users = load_users()
     users[name] = {"email": email(name), "team_role": role}
     save_users(users)

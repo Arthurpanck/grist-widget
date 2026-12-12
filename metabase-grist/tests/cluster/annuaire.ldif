@@ -1,0 +1,21 @@
+dn: ou=people,dc=entreprise,dc=test
+objectClass: organizationalUnit
+ou: people
+
+dn: uid=admin.grist,ou=people,dc=entreprise,dc=test
+objectClass: inetOrgPerson
+uid: admin.grist
+cn: Admin Grist
+givenName: Admin
+sn: Grist
+mail: admin.grist@entreprise.test
+userPassword: Admin-Grist-2026
+
+dn: uid=svc-metabase,ou=people,dc=entreprise,dc=test
+objectClass: inetOrgPerson
+uid: svc-metabase
+cn: Service Metabase
+givenName: Service
+sn: Metabase
+mail: svc-metabase@entreprise.test
+userPassword: Svc-Metabase-2026

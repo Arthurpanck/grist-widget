@@ -26,7 +26,7 @@ MANAGED = "grist-metabase-sync"
 
 def reader_docs():
     """{doc_id: name} for what the service account can read in full in the team site."""
-    key = lab.dotenv()["GRIST_SERVICE_API_KEY"]
+    key = lab.E.get("GRIST_SERVICE_API_KEY") or lab.dotenv()["GRIST_SERVICE_API_KEY"]
     status, workspaces = lab.request(urllib.request.build_opener(), "GET",
                                      f"{lab.GRIST}/api/orgs/{lab.TEAM}/workspaces",
                                      headers={"Authorization": "Bearer " + key})

@@ -3,3 +3,5 @@ plugins/*
 .env
 tests/.lab/
 __pycache__/
+tests/.lab-cluster/
+tests/cluster/.secrets

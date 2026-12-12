@@ -1,0 +1,168 @@
+# Test bench only: what the target cluster already has before the integration is installed. A Grist team site
+# with its home database on PostgreSQL, logins through OpenID Connect, and a PostgreSQL database for Metabase.
+# The namespace enforces the "restricted" pod security standard and every pod runs under a high, arbitrary UID,
+# as OpenShift's restricted-v2 SCC does.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: donnees
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: grist-db, namespace: donnees}
+spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: grist-persist, namespace: donnees}
+spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 2Gi}}}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: metabase-db, namespace: donnees}
+spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: grist-db, namespace: donnees}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: grist-db}}
+  template:
+    metadata: {labels: {app: grist-db}}
+    spec:
+      securityContext: {runAsUser: 70, runAsGroup: 70, fsGroup: 70, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          env:
+            - {name: POSTGRES_DB, value: grist}
+            - {name: POSTGRES_USER, value: grist}
+            - {name: POSTGRES_PASSWORD, value: grist-db-pass}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports: [{containerPort: 5432}]
+          readinessProbe: {exec: {command: [pg_isready, -U, grist]}, periodSeconds: 5}
+          volumeMounts: [{name: data, mountPath: /var/lib/postgresql/data}]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: grist-db}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: grist-db, namespace: donnees}
+spec:
+  selector: {app: grist-db}
+  ports: [{port: 5432, targetPort: 5432}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: metabase-db, namespace: donnees}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: metabase-db}}
+  template:
+    metadata: {labels: {app: metabase-db}}
+    spec:
+      securityContext: {runAsUser: 70, runAsGroup: 70, fsGroup: 70, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          env:
+            - {name: POSTGRES_DB, value: metabase}
+            - {name: POSTGRES_USER, value: metabase}
+            - {name: POSTGRES_PASSWORD, value: metabase-db-pass}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports: [{containerPort: 5432}]
+          readinessProbe: {exec: {command: [pg_isready, -U, metabase]}, periodSeconds: 5}
+          volumeMounts: [{name: data, mountPath: /var/lib/postgresql/data}]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: metabase-db}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: metabase-db, namespace: donnees}
+spec:
+  selector: {app: metabase-db}
+  ports: [{port: 5432, targetPort: 5432}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: grist, namespace: donnees}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: grist}}
+  template:
+    metadata: {labels: {app: grist}}
+    spec:
+      securityContext: {runAsUser: 1000680000, runAsGroup: 0, fsGroup: 1000680000, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      # the login provider is reached by its public name, through the ingress of the node
+      hostAliases:
+        - {ip: "172.30.0.10", hostnames: [dex.lab.test]}
+      containers:
+        - name: grist
+          image: gristlabs/grist:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: GRIST_SESSION_SECRET, value: lab-session-secret}
+            - {name: GRIST_SINGLE_ORG, value: equipe}
+            - {name: GRIST_DEFAULT_EMAIL, value: admin.grist@entreprise.test}
+            - {name: GRIST_ADMIN_EMAIL, value: admin.grist@entreprise.test}
+            - {name: GRIST_IN_SERVICE, value: "true"}
+            - {name: APP_HOME_URL, value: "http://grist.lab.test"}
+            - {name: GRIST_OIDC_IDP_ISSUER, value: "http://dex.lab.test"}
+            - {name: GRIST_OIDC_IDP_CLIENT_ID, value: grist}
+            - {name: GRIST_OIDC_IDP_CLIENT_SECRET, value: grist-oidc-secret}
+            - {name: GRIST_OIDC_IDP_SCOPES, value: "openid email profile"}
+            - {name: GRIST_OIDC_IDP_SKIP_END_SESSION_ENDPOINT, value: "true"}
+            - {name: GRIST_OIDC_SP_IGNORE_EMAIL_VERIFIED, value: "true"}
+            - {name: GRIST_FORCE_LOGIN, value: "true"}
+            - {name: TYPEORM_TYPE, value: postgres}
+            - {name: TYPEORM_HOST, value: grist-db}
+            - {name: TYPEORM_PORT, value: "5432"}
+            - {name: TYPEORM_DATABASE, value: grist}
+            - {name: TYPEORM_USERNAME, value: grist}
+            - {name: TYPEORM_PASSWORD, value: grist-db-pass}
+            - {name: HOME, value: /persist}
+          ports: [{containerPort: 8484}]
+          readinessProbe: {httpGet: {path: /status, port: 8484}, periodSeconds: 5}
+          volumeMounts: [{name: persist, mountPath: /persist}]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+      volumes:
+        - name: persist
+          persistentVolumeClaim: {claimName: grist-persist}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: grist, namespace: donnees}
+spec:
+  selector: {app: grist}
+  ports: [{port: 8484, targetPort: 8484}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: grist, namespace: donnees}
+spec:
+  rules:
+    - host: grist.lab.test
+      http:
+        paths:
+          - {path: /, pathType: Prefix, backend: {service: {name: grist, port: {number: 8484}}}}
+---
+# In place of the OpenShift Route of openshift/metabase-grist.yaml.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: metabase, namespace: donnees}
+spec:
+  rules:
+    - host: metabase.lab.test
+      http:
+        paths:
+          - {path: /, pathType: Prefix, backend: {service: {name: metabase, port: {number: 3000}}}}
