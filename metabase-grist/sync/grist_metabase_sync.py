@@ -60,6 +60,7 @@ import logging
 import os
 import re
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -189,13 +190,46 @@ class Grist:
                 docs[doc["id"]] = {"name": doc["name"], "workspace": ws["name"], "updated_at": doc.get("updatedAt")}
         return docs
 
+    STRUCTURE_MAX_BYTES = 32 * 1024 * 1024
+
+    def structure(self, doc_id):
+        """({table id: {column id: Grist's fields for it (type, label, widgetOptions, colRef, visibleCol)}},
+        currency set for the whole document or None), read from a copy of the document without its rows nor its
+        history. Unlike the tables API, that download does not make Grist open the document (load it in memory):
+        reading the labels of a large document costs Grist no RAM. None when this Grist gives no such copy."""
+        url = f"{self.cfg.grist_url}/api/docs/{doc_id}/download?nohistory=true&template=true"
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self.cfg.grist_key})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = resp.read(self.STRUCTURE_MAX_BYTES + 1)
+        except urllib.error.HTTPError:
+            return None
+        if len(data) > self.STRUCTURE_MAX_BYTES:  # the rows were not left out: not a copy to hold in memory
+            return None
+        db = sqlite3.connect(":memory:")
+        try:
+            db.deserialize(data)
+            tables = {}
+            for table, col, ref, kind, label, options, visible in db.execute(
+                    "select t.tableId, c.colId, c.id, c.type, c.label, c.widgetOptions, c.visibleCol"
+                    " from _grist_Tables_column c join _grist_Tables t on t.id = c.parentId"):
+                tables.setdefault(table, {})[col] = {"colRef": ref, "type": kind, "label": label,
+                                                     "widgetOptions": options, "visibleCol": visible}
+            settings = db.execute("select documentSettings from _grist_DocInfo").fetchone()
+            return tables, json.loads((settings and settings[0]) or "{}").get("currency") or None
+        except (sqlite3.Error, ValueError, AttributeError):
+            return None
+        finally:
+            db.close()
+
     def columns(self, doc_id, table):
-        """{column id: Grist's fields for it (type, label, widgetOptions, colRef, visibleCol...)}"""
+        """The same fields for one table through the tables API, which makes Grist open the document: only used
+        when structure() gives nothing."""
         cols = self.get(f"/api/docs/{doc_id}/tables/{urllib.parse.quote(table, safe='')}/columns")["columns"]
         return {c["id"]: c["fields"] for c in cols}
 
     def default_currency(self, doc_id):
-        """The currency set for the whole document, or None."""
+        """The currency set for the whole document, or None (through the SQL API: same remark as columns())."""
         try:
             sql = urllib.parse.quote("select documentSettings from _grist_DocInfo")
             records = self.get(f"/api/docs/{doc_id}/sql?q={sql}")["records"]
@@ -326,6 +360,7 @@ class Reconciler:
         self.present_pending = {}  # database id -> since when its Grist labels and formats are to (re)apply
         self.sync_budget = 0       # schema syncs still allowed in the current pass
         self.present_budget = 0    # databases whose presentation may still be applied in the current pass
+        self.structures = {}       # doc id -> (updatedAt, its structure), while its presentation is pending
         self.status = {"last_success": None, "last_error": None, "passes": 0, "summary": {}}
 
     # ---- desired permissions -----------------------------------------------------------------------------------
@@ -639,10 +674,11 @@ class Reconciler:
             since = self.present_pending[db["id"]]
             if now - since >= 20 and db.get("initial_sync_status") == "complete":
                 self.present_budget -= 1
-                changed = self.apply_presentation(db["id"], doc_id)
+                changed = self.apply_presentation(db["id"], doc_id, doc["updated_at"])
                 # Metabase reads the tables one after the other: come back until a visit finds nothing left to do
                 if (not changed and now - since >= 60) or now - since >= 900:
                     del self.present_pending[db["id"]]
+                    self.structures.pop(doc_id, None)
 
     @staticmethod
     def edited_recently(updated_at, hours=24):
@@ -652,7 +688,7 @@ class Reconciler:
             return False
         return (dt.datetime.now(dt.timezone.utc) - when).total_seconds() < hours * 3600
 
-    def apply_presentation(self, db_id, doc_id):
+    def apply_presentation(self, db_id, doc_id, version=None):
         """What Grist knows about a column and a SQLite file cannot carry: its label ("Date de commande"), the column
         shown in place of a reference (the client's name rather than its row number), currency and percent formats.
         Returns the number of changes made to Metabase."""
@@ -660,16 +696,24 @@ class Reconciler:
             return 0
         mb = self.mb
         meta = mb.call("GET", f"/api/database/{db_id}/metadata?include_hidden=true")
-        grist, by_ref = {}, {}
-        for table in meta.get("tables", []):
-            try:
-                grist[table["name"]] = self.grist.columns(doc_id, table["name"])
-            except HttpError:
-                continue
-            for col_id, info in grist[table["name"]].items():
-                by_ref[info.get("colRef")] = (table["name"], col_id)
+        cached = self.structures.get(doc_id)
+        if not cached or cached[0] != version or version is None:
+            cached = self.structures[doc_id] = (version, self.grist.structure(doc_id))
+        grist, by_ref, currency = {}, {}, False
+        if cached[1]:
+            everything, currency = cached[1]
+            grist = {t["name"]: everything[t["name"]] for t in meta.get("tables", []) if t["name"] in everything}
+        else:
+            for table in meta.get("tables", []):
+                try:
+                    grist[table["name"]] = self.grist.columns(doc_id, table["name"])
+                except HttpError:
+                    continue
+        for table, cols in grist.items():
+            for col_id, info in cols.items():
+                by_ref[info.get("colRef")] = (table, col_id)
         fields = {(t["name"], f["name"]): f for t in meta.get("tables", []) for f in t.get("fields", [])}
-        currency, changes, shown_for_refs = False, 0, set()
+        changes, shown_for_refs = 0, set()
         for (table, name), field in fields.items():
             info = grist.get(table, {}).get(name)
             if not info:

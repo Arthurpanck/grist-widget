@@ -39,6 +39,9 @@ Il s'agit d'un pilote Metabase qui hérite du pilote SQLite intégré (`driver/s
   la dernière vérification date de plus de `refresh-seconds` (30 s), le pilote demande à Grist la date de dernière
   modification du document (un appel léger, qui n'ouvre pas le document) et ne retélécharge que si elle a changé.
   Un document que personne ne modifie n'est donc pas retéléchargé, sauf une fois par heure par précaution.
+  Le téléchargement ne fait pas non plus ouvrir le document par Grist (il ne le charge pas en mémoire), parce que
+  le compte de service est propriétaire : Grist copie alors le fichier tel quel. Voir « Ce que le connecteur coûte
+  à Grist » au §6.
   L'instantané est obtenu de l'une de deux façons :
   - **Mode API** (par défaut) : `GET /api/docs/:docId/download?nohistory=true` avec la clé API d'un compte
     Grist. Il n'y a aucun volume partagé, cela fonctionne avec le stockage S3 de Grist et cela traverse le réseau
@@ -138,7 +141,9 @@ Autres comportements :
 - le service reporte dans Metabase la présentation choisie dans Grist : les libellés de colonnes
   (« Date de commande ») deviennent les noms d'affichage ; une référence s'affiche par la colonne que Grist montre
   (le nom du client plutôt que son numéro) ; les formats monétaire et pourcentage sont repris. Ce qu'un
-  administrateur règle ensuite à la main dans Metabase est conservé ;
+  administrateur règle ensuite à la main dans Metabase est conservé. Le service lit ces réglages dans une copie
+  du document sans ses lignes (quelques centaines de ko, même pour un gros document), sans le faire ouvrir par
+  Grist ;
 - Metabase relit la structure de chaque base une fois par jour, à une heure répartie selon le document ; quand un
   document est modifié, le service demande une relecture, au plus une par document toutes les
   `SCHEMA_SYNC_MIN_SECONDS` (60) et cinq par passage ;
@@ -289,12 +294,31 @@ mais ses requêtes échouent (voir plus bas).
 | Graphe de permissions Metabase à 122 groupes | 0,6 Mo, lu en 0,4 s |
 | 100 puis 45 documents supprimés d'un coup | Tous les accès retirés au passage suivant (45 groupes vidés en 4 s) |
 | Mémoire du service | 27 Mo |
-| Mémoire de Grist quand Metabase relit 119 bases en 28 s | **De 0,7 à 4,2 Go**, retour à la normale en 20 s : Grist ouvre chaque document téléchargé |
+| Mémoire de Grist quand Metabase relit 119 bases en 28 s, **compte de service non propriétaire** | **De 0,7 à 4,2 Go**, retour à la normale en 20 s : pour un non-propriétaire, Grist ouvre chaque document téléchargé |
 
-Ce dernier point a conduit à répartir les relectures quotidiennes sur 24 heures et à plafonner les créations par
-passage. Trois défauts sont aussi sortis de ces essais et ont été corrigés : un passage pouvait créer 67 bases
-d'affilée et durer 92 s ; 94 relectures échouaient en rafale quand des documents étaient supprimés pendant un
-passage ; vider 100 groupes prenait 60 s (un appel par membre).
+Ce dernier point a conduit à répartir les relectures quotidiennes sur 24 heures, à plafonner les créations par
+passage, puis à rendre le compte de service propriétaire de l'espace d'équipe, ce qui supprime ces ouvertures
+(mesures ci-dessous). Trois défauts sont aussi sortis de ces essais et ont été corrigés : un passage pouvait créer
+67 bases d'affilée et durer 92 s ; 94 relectures échouaient en rafale quand des documents étaient supprimés pendant
+un passage ; vider 100 groupes prenait 60 s (un appel par membre).
+
+**Ce que le connecteur coûte à Grist** (compte de service propriétaire ; Grist seul sur le banc, 310 Mo au repos) :
+
+| Appel fait à Grist | Petit document (0,3 Mo) | Gros document (300 000 lignes × 10 colonnes, 99 Mo sur disque) |
+|---|---|---|
+| Date de dernière modification (au plus toutes les 30 s par document interrogé) | 0 Mo, moins de 0,4 s | 0 Mo, 24 ms |
+| Téléchargement par Metabase (après une modification) | +2 Mo, 0,6 s | +15 Mo, 1,6 s pour 28 Mo transférés |
+| Copie sans lignes lue par le service (libellés, formats) | non mesuré | +8 Mo, 0,7 s pour 180 ko |
+| *Pour comparaison : le même document ouvert dans Grist par un utilisateur* | *+52 Mo* | *+400 Mo, gardés 2 à 3 min après la dernière action* |
+
+- Aucun de ces appels ne fait ouvrir le document par Grist : pas de moteur de formules lancé, rien dans son journal.
+  Vérifié en redémarrant le service, qui a fait relire 22 documents en 80 s : aucune ouverture, mémoire stable.
+- Cela tient au rôle du compte de service. Le même téléchargement fait avec la clé d'un simple éditeur fait ouvrir
+  le document (vérifié) : ne rétrogradez pas le compte de service.
+- Les 267 colonnes des 22 documents du banc ont été lues des deux façons (copie sans lignes, API de Grist) :
+  0 différence. Si Grist ne fournit pas cette copie, le service revient à l'API, qui ouvre le document.
+- Ce qui reste à la charge de Grist est du disque et du processeur, pas de la mémoire : à chaque téléchargement il
+  copie le fichier du document sur son disque avant de l'envoyer.
 - SQL natif (administrateur) sur une base publiée : `ATTACH`, extensions et écritures refusés.
 - Service lancé avec un UID arbitraire, système de fichiers en lecture seule, sans capacités : passage correct.
 - `scripts/smoke_test.py` sur la pile complète : 9 vérifications sur 9.
@@ -387,7 +411,10 @@ Ce qu'il faut savoir avant de décider :
 7. **Documents privés** (héritage de l'équipe coupé) : non publiés, même un propriétaire de l'équipe ne les voit
    pas.
 8. **Une base Metabase par document.** Pas de jointure entre documents dans l'éditeur graphique.
-9. **Ce qui ne passe pas dans Metabase** : les pièces jointes ; les tables de synthèse (à refaire avec *Résumer*) ;
+9. **Ce qui ne passe pas dans Metabase** : les pièces jointes (elles n'apparaissent pas, mais leurs fichiers sont
+   stockés dans le document et donc transférés à chaque téléchargement : un document chargé de pièces jointes
+   lourdes et souvent modifié coûte du réseau et du disque, pas de mémoire) ; les tables de synthèse (à refaire
+   avec *Résumer*) ;
    les listes (`ChoiceList`, `RefList`) arrivent en texte « a, b », filtrables par « contient » mais pas une valeur
    par ligne ; les noms de tables sont les identifiants Grist ; une formule sans type qui renvoie une date arrive
    en texte : donnez-lui le type Date dans Grist. Après un changement de version du pilote, lancez *Synchroniser
@@ -404,9 +431,10 @@ Ce qu'il faut savoir avant de décider :
 13. **Côté Grist sur OpenShift, indépendamment du connecteur** : sous UID aléatoire, Grist exécute les formules
     sans sandbox. À traiter avec l'équipe plateforme.
 
-**Échelle.** Testé jusqu'à 164 documents publiés. Au-delà de quelques centaines, deux points sont à mesurer avant
-de généraliser : la mémoire de Grist (comptez environ 35 Mo par document ouvert au même moment, y compris lors des
-relectures de Metabase) et le graphe de permissions de Metabase, qui grandit comme le carré du nombre de documents.
+**Échelle.** Testé jusqu'à 164 documents publiés. Au-delà de quelques centaines, le point à mesurer avant de
+généraliser est le graphe de permissions de Metabase, qui grandit comme le carré du nombre de documents. La mémoire
+de Grist ne dépend pas du connecteur tant que le compte de service est propriétaire (§6, « Ce que le connecteur
+coûte à Grist ») ; elle suit, comme avant, les documents que les utilisateurs ouvrent dans Grist.
 
 **Non testé :**
 
