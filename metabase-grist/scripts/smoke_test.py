@@ -57,7 +57,8 @@ try:
     F = {(t["name"], f["name"]): f for t in meta["tables"] for f in t["fields"]}
     check("internal tables hidden", not any(n.startswith("_grist") for n in tables), sorted(tables))
     check("Ref column is a foreign key", F[("Commandes", "Client")]["fk_target_field_id"] == F[("Clients", "id")]["id"])
-    check("Date column coerced", F[("Commandes", "Date_commande")]["effective_type"] == "type/Instant")
+    check("Date column is a date", F[("Commandes", "Date_commande")]["base_type"] == "type/Date",
+          F[("Commandes", "Date_commande")]["base_type"])
     check("helper columns hidden", ("Commandes", "manualSort") not in F)
 
     def run(query):

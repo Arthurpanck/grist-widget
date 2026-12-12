@@ -12,7 +12,7 @@ manifestes OpenShift et le bilan des tests (Grist `latest` et Metabase v0.65.7.3
 |---|---|
 | Existe-t-il un connecteur open source Grist ↔ Metabase ? | **Non.** Rien sur GitHub. Le forum Grist conseille de pointer le pilote SQLite de Metabase sur le fichier `.grist`. |
 | Est-ce que le pilote SQLite natif de Metabase marche sur un `.grist` ? | **Ça se connecte en 5 minutes, mais ce n'est pas exploitable en prod** (voir plus bas). |
-| Faut-il beaucoup de code pour bien le faire ? | **Non** : environ 500 lignes de Clojure pour le pilote, sans aucune chaîne de build (le `.jar` n'est qu'un zip du source), et environ 650 lignes de Python pour le service de publication. |
+| Faut-il beaucoup de code pour bien le faire ? | **Non** : environ 650 lignes de Clojure pour le pilote, sans aucune chaîne de build (le `.jar` n'est qu'un zip du source), et environ 750 lignes de Python pour le service de publication. |
 | Un utilisateur non admin peut-il exploiter ses documents Grist dans Metabase ? | **Oui, sans rien faire** : le service publie chaque document de l'espace d'équipe pour ses propriétaires Grist (§3). Metabase open source ne permet pas à un non-admin d'ajouter lui-même une source. |
 | Difficulté en prod sur OpenShift | **Moyenne** : rien de bloquant, mais un pilote communautaire à maintenir au rythme de Metabase et un petit service de plus à exploiter. |
 
@@ -46,15 +46,32 @@ Il s'agit d'un pilote Metabase qui hérite du pilote SQLite intégré (`driver/s
 - Les instantanés non relus depuis 24 h (`MB_GRIST_CACHE_MAX_AGE_HOURS`) sont supprimés du cache.
 - Chaque requête ouvre sa propre connexion SQLite sur l'instantané courant, ce qui rend visible tout de suite un
   instantané qui vient d'être rafraîchi.
-- **La synchronisation lit les métadonnées Grist** (`_grist_Tables`, `_grist_Tables_column`) :
-  - les tables internes et les colonnes techniques (`manualSort`, `gristHelper_*`) sont masquées ;
-  - `Date` et `DateTime` deviennent des dates (coercion `UNIXSeconds->DateTime`), ce qui permet de regrouper par
-    jour, mois ou trimestre et de filtrer par période. Les `DateTime` sont affichées dans le fuseau du conteneur
-    Metabase (variable `TZ`, par exemple `Europe/Paris`) ;
-  - `Ref:Table` devient une clé étrangère vers `Table.id`, d'où des jointures implicites (« Client → Segment ») ;
-  - `Choice` devient une catégorie, et `ChoiceList`, `RefList` et `Attachments` du JSON ;
-  - le libellé et la formule de chaque colonne vont dans sa description (« Montant HT — Formule : $Quantite * … »).
-- En SQL natif, les colonnes `Date` sont relues correctement.
+- **Metabase ne lit pas le fichier `.grist` tel quel.** Ce fichier est le stockage de travail de Grist, pas une
+  base faite pour être interrogée. À chaque rafraîchissement, le pilote en tire une base SQLite ordinaire, et c'est
+  elle que Metabase lit, y compris en SQL natif :
+
+  | Dans Grist | Dans Metabase |
+  |---|---|
+  | Tables de l'utilisateur | Tables, sous leur identifiant Grist |
+  | Tables internes (`_grist_*`, `_gristsys_*`), tables de synthèse, table `Table1` vide jamais touchée | Absentes |
+  | Colonnes techniques (`manualSort`, `gristHelper_*`) | Absentes |
+  | `Text`, `Choice` | Texte (`Choice` : catégorie) |
+  | `Numeric`, `Int` | Nombre décimal, entier. Un texte saisi dans une colonne numérique devient vide |
+  | `Bool` | Booléen (vrai / faux) |
+  | `Date` | Date |
+  | `DateTime` | Date et heure, dans le fuseau de la colonne (à défaut celui du document) |
+  | `Ref:Table` | Entier avec clé étrangère vers `Table.id` ; une référence vide est vide (et non `0`) |
+  | `ChoiceList` | Texte « a, b » |
+  | `RefList:Table` | Texte des valeurs de la colonne que Grist affiche pour la référence (« Support, Formation ») |
+  | `Attachments` (pièces jointes) | Absente |
+  | Formule sans type (`Any`) | Nombre si elle ne contient que des nombres, sinon texte |
+  | Cellule en erreur (`#DIV/0!`…) | Vide |
+
+- **Les références sont des jointures.** Grâce aux clés étrangères, l'éditeur graphique propose les colonnes de la
+  table liée (« Client → Segment ») et pré-remplit la condition à l'étape *Joindre des données*
+  (`Commandes.Client = Clients.ID`), dans les deux sens.
+- La description de chaque colonne reprend son libellé, sa description Grist et sa formule
+  (« Montant HT — Formule : $Quantite * … »).
 - Les protections du pilote SQLite sont conservées : lecture seule, `ATTACH` interdit, extensions interdites,
   `MB_READABLE_PATHS`.
 
@@ -67,11 +84,11 @@ mais l'usage normal passe par le service de publication du §3.
 
 `scripts/smoke_test.py` rejoue la liste suivante. Relancez-le avant chaque montée de version de Metabase.
 
-- La synchronisation donne 4 tables métier au lieu de 36, les FK sont créées et les dates coercées.
+- La synchronisation donne 4 tables métier au lieu de 36, les clés étrangères sont créées et les dates sont des dates.
 - Commandes par année, mois et trimestre ; filtre sur une période de `DateTime` ; délai moyen entre deux dates
   (`datetime-diff`).
 - Chiffre d'affaires par segment client et par produit, par jointure implicite via les références.
-- Le SQL natif renvoie de vraies dates pour les colonnes `Date`.
+- Le SQL natif renvoie de vraies dates.
 - Fraîcheur : une modification dans Grist est visible dans Metabase après `refresh-seconds`.
 - Une requête Metabase de 6 s n'empêche plus les écritures Grist (aucun `SQLITE_BUSY`).
 - Les ajouts de colonnes remontent à la synchronisation suivante.
@@ -114,7 +131,10 @@ Autres comportements :
 
 - une base n'est créée que lorsqu'un propriétaire du document a un compte Metabase (première connexion faite) ;
 - le nom de la base suit le nom du document et du dossier ;
-- les libellés de colonnes Grist (« Date de commande ») deviennent les noms d'affichage Metabase ;
+- le service reporte dans Metabase la présentation choisie dans Grist : les libellés de colonnes
+  (« Date de commande ») deviennent les noms d'affichage ; une référence s'affiche par la colonne que Grist montre
+  (le nom du client plutôt que son numéro) ; les formats monétaire et pourcentage sont repris. Ce qu'un
+  administrateur règle ensuite à la main dans Metabase est conservé ;
 - Metabase relit la structure de chaque base une fois par jour, à une heure répartie selon le document ; quand un
   document est modifié, le service demande une relecture, au plus une par document toutes les
   `SCHEMA_SYNC_MIN_SECONDS` (300) et cinq par passage ;
@@ -215,7 +235,7 @@ mais ses requêtes échouent (voir plus bas).
 |---|---|---|
 | Une question enregistrée dans une collection partagée montre ses lignes à des non-propriétaires (Metabase ne vérifie que le droit sur la collection) | Le service retire au groupe « Tous les utilisateurs » l'accès aux collections partagées | Les deux attaquants reçoivent 403 sur les questions et voient une collection racine vide |
 | Une table ou une colonne ajoutée dans Grist n'apparaît pas avant la nuit | Le service demande une relecture quand le document a changé, y compris après son propre redémarrage | Table visible en 2 à 3 min |
-| Une `DateTime` de 20:00 (Paris) s'affichait 19:00 | Conversion dans le fuseau du conteneur (`TZ`) | 20:00 affiché, regroupement par heure juste |
+| Une `DateTime` de 20:00 (Paris) s'affichait 19:00 | Conversion dans le fuseau de la colonne Grist | 20:00 affiché, regroupement par heure juste |
 | Créer une base « en attente » faisait échouer l'appel Metabase alors que la base était créée | Le pilote sert un document vide pendant l'attente | Création, fermeture, libération en un passage |
 
 **Autres vérifications faites à la main :**
@@ -261,6 +281,13 @@ passage ; vider 100 groupes prenait 60 s (un appel par membre).
 - SQL natif (administrateur) sur une base publiée : `ATTACH`, extensions et écritures refusés.
 - Service lancé avec un UID arbitraire, système de fichiers en lecture seule, sans capacités : passage correct.
 - `scripts/smoke_test.py` sur la pile complète : 9 vérifications sur 9.
+- `tests/import_test.py` : un document avec tous les types de colonnes et les cas pénibles (référence vide, date
+  vide, erreur de formule, texte dans une colonne numérique, table de synthèse, pièce jointe) ; 29 vérifications
+  sur 29 : tables, types, clés étrangères, libellés, formats, valeurs, filtres, regroupements, jointures.
+- Dans l'interface de Metabase, avec un compte propriétaire : les références s'affichent par nom, et l'étape
+  *Joindre des données* pré-remplit la condition dans les deux sens.
+- Mode « règles Grist » avec la clé d'un éditeur bridé : la table et la colonne cachées sont absentes, la référence
+  vers la table cachée reste un simple nombre, le reste est identique.
 
 ## 7. Sécurité
 
@@ -296,8 +323,11 @@ Ce qu'il faut savoir avant de décider :
 7. **Documents privés** (héritage de l'équipe coupé) : non publiés, même un propriétaire de l'équipe ne les voit
    pas.
 8. **Une base Metabase par document.** Pas de jointure entre documents dans l'éditeur graphique.
-9. **Particularités Grist** : booléens en 1/0 ; référence vide à `0` et non `NULL` ; listes de choix en JSON ; noms
-   de tables = identifiants Grist ; en SQL natif les `DateTime` restent en secondes.
+9. **Ce qui ne passe pas dans Metabase** : les pièces jointes ; les tables de synthèse (à refaire avec *Résumer*) ;
+   les listes (`ChoiceList`, `RefList`) arrivent en texte « a, b », filtrables par « contient » mais pas une valeur
+   par ligne ; les noms de tables sont les identifiants Grist ; une formule sans type qui renvoie une date arrive
+   en texte : donnez-lui le type Date dans Grist. Après un changement de version du pilote, lancez *Synchroniser
+   le schéma* sur les bases existantes (sinon Metabase le fait dans les 24 h).
 10. **Le service dépend du schéma interne de Grist** (cinq tables de droits) et le pilote de l'API interne des
    pilotes Metabase. Épinglez les deux versions ; rejouez `tests/owners_test.py` et `scripts/smoke_test.py` avant
    chaque montée de version. D'après le

@@ -78,6 +78,9 @@ def can_read(user, entry):
         status, r = lab.mb(user, "POST", "/api/dataset", {
             "database": entry["db"], "type": "query", "query": {"source-table": entry["table"], "limit": 1}})
         builder = status in (200, 202) and isinstance(r, dict) and not r.get("error") and "data" in r
+    else:
+        # a document with nothing to show yet (only Grist's untouched default table): the database itself answers
+        builder = lab.mb(user, "GET", f"/api/database/{entry['db']}")[0] == 200
     status, r = lab.mb(user, "POST", "/api/dataset", {
         "database": entry["db"], "type": "native", "native": {"query": "select name from sqlite_master limit 1"}})
     native = status in (200, 202) and isinstance(r, dict) and not r.get("error") and "data" in r

@@ -9,6 +9,7 @@ production.
 | `lab.py` | Agir comme un utilisateur donné sur Grist et sur Metabase (même e-mail des deux côtés) |
 | `invariants.py` | Vérifier la propriété centrale : dans Metabase, chacun interroge exactement les documents dont Grist le dit propriétaire |
 | `owners_test.py` | Comparer la requête SQL des propriétaires à la réponse de Grist ; à relancer après chaque montée de version de Grist |
+| `import_doc.py`, `import_test.py` | Créer un document avec tous les types de colonnes et vérifier comment il arrive dans Metabase (tables, types, références, valeurs, présentation) |
 | `load_test.py` | Créer N documents d'un coup et mesurer le délai de publication et la durée d'un passage |
 
 ## Utilisateurs
@@ -45,7 +46,7 @@ dans Metabase. `admin` est propriétaire de l'équipe Grist et administrateur Me
 | SQL en lecture | `GET /api/docs/<doc>/sql?q=select%20count(*)%20from%20T` |
 
 Types de colonnes : `Text`, `Numeric`, `Int`, `Bool`, `Date`, `DateTime:Europe/Paris`, `Choice`, `ChoiceList`,
-`Ref:<Table>`, `RefList:<Table>`, `Attachments`, `Any`. Les dates sont des secondes Unix.
+`Ref:<Table>`, `RefList:<Table>`, `Attachments`, `Any`. Dans l'API Grist, les dates sont des secondes Unix.
 
 Le compte de service est `metabase-service@example.com` (propriétaire de l'équipe).
 

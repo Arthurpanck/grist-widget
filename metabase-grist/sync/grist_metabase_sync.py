@@ -171,9 +171,19 @@ class Grist:
                 docs[doc["id"]] = {"name": doc["name"], "workspace": ws["name"], "updated_at": doc.get("updatedAt")}
         return docs
 
-    def column_labels(self, doc_id, table):
+    def columns(self, doc_id, table):
+        """{column id: Grist's fields for it (type, label, widgetOptions, colRef, visibleCol...)}"""
         cols = self.get(f"/api/docs/{doc_id}/tables/{urllib.parse.quote(table, safe='')}/columns")["columns"]
-        return {c["id"]: c["fields"].get("label") for c in cols}
+        return {c["id"]: c["fields"] for c in cols}
+
+    def default_currency(self, doc_id):
+        """The currency set for the whole document, or None."""
+        try:
+            sql = urllib.parse.quote("select documentSettings from _grist_DocInfo")
+            records = self.get(f"/api/docs/{doc_id}/sql?q={sql}")["records"]
+            return json.loads(records[0]["fields"]["documentSettings"] or "{}").get("currency") or None
+        except (HttpError, LookupError, ValueError, TypeError):
+            return None
 
 
 def grist_owners(cfg: Config, doc_ids):
@@ -286,8 +296,9 @@ class Reconciler:
         self.retry_after = {}      # doc_id -> time before which creating its database is not retried
         self.seen_update = {}      # doc_id -> Grist updatedAt at the last schema sync we asked for
         self.synced_at = {}        # doc_id -> time of that sync
-        self.labels_pending = set()  # database ids whose Grist labels are still to apply
+        self.present_pending = {}  # database id -> since when its Grist labels and formats are to (re)apply
         self.sync_budget = 0       # schema syncs still allowed in the current pass
+        self.present_budget = 0    # databases whose presentation may still be applied in the current pass
         self.status = {"last_success": None, "last_error": None, "passes": 0, "summary": {}}
 
     # ---- desired permissions -----------------------------------------------------------------------------------
@@ -444,7 +455,7 @@ class Reconciler:
                         mb.write("PUT", f"/api/database/{db['id']}", {"details": self.details(doc_id, hold=False)},
                                  what=f"~ database {db['id']} released")
                         mb.write("POST", f"/api/database/{db['id']}/sync_schema", what=f"~ sync of database {db['id']}")
-                        self.labels_pending.add(db["id"])
+                        self.present_pending[db["id"]] = now
                         self.seen_update[doc_id] = docs[doc_id]["updated_at"]
                         self.synced_at[doc_id] = now
                     except HttpError as e:
@@ -472,10 +483,12 @@ class Reconciler:
                         log.error("membership not added: %s", e)
 
         # 7. Upkeep of published documents: names, the service account's key, schema syncs, labels.
-        self.sync_budget = 5
+        self.sync_budget = self.present_budget = 5
         for doc_id, db in dbs.items():
             if doc_id not in docs:
                 continue
+            if self.status["passes"] == 0:  # after a restart, every published document is visited once
+                self.present_pending.setdefault(db["id"], now - 60)
             doc = docs[doc_id]
             try:
                 self.upkeep(doc, db, doc_groups.get(doc_id), now)
@@ -591,11 +604,15 @@ class Reconciler:
                 # Typically the document was deleted or closed to the service account since this pass listed it.
                 log.warning("schema sync of %r (%s) refused, retried later: %s", doc["name"], doc_id, e)
             self.synced_at[doc_id] = now
-            self.labels_pending.add(db["id"])
-        elif db["id"] in self.labels_pending and now - self.synced_at.get(doc_id, 0) >= 20:
-            if db.get("initial_sync_status") == "complete":
-                self.apply_labels(db["id"], doc_id)
-                self.labels_pending.discard(db["id"])
+            self.present_pending[db["id"]] = now
+        elif db["id"] in self.present_pending and self.present_budget > 0:
+            since = self.present_pending[db["id"]]
+            if now - since >= 20 and db.get("initial_sync_status") == "complete":
+                self.present_budget -= 1
+                changed = self.apply_presentation(db["id"], doc_id)
+                # Metabase reads the tables one after the other: come back until a visit finds nothing left to do
+                if (not changed and now - since >= 60) or now - since >= 900:
+                    del self.present_pending[db["id"]]
 
     @staticmethod
     def edited_recently(updated_at, hours=24):
@@ -605,20 +622,76 @@ class Reconciler:
             return False
         return (dt.datetime.now(dt.timezone.utc) - when).total_seconds() < hours * 3600
 
-    def apply_labels(self, db_id, doc_id):
-        """Grist column labels ("Date de commande") become Metabase display names."""
+    def apply_presentation(self, db_id, doc_id):
+        """What Grist knows about a column and a SQLite file cannot carry: its label ("Date de commande"), the column
+        shown in place of a reference (the client's name rather than its row number), currency and percent formats.
+        Returns the number of changes made to Metabase."""
         if self.cfg.dry_run:
-            return
-        meta = self.mb.call("GET", f"/api/database/{db_id}/metadata?include_hidden=true")
+            return 0
+        mb = self.mb
+        meta = mb.call("GET", f"/api/database/{db_id}/metadata?include_hidden=true")
+        grist, by_ref = {}, {}
         for table in meta.get("tables", []):
             try:
-                labels = self.grist.column_labels(doc_id, table["name"])
+                grist[table["name"]] = self.grist.columns(doc_id, table["name"])
             except HttpError:
                 continue
-            for field in table.get("fields", []):
-                label = labels.get(field["name"])
-                if label and label != field["name"] and label != field.get("display_name"):
-                    self.mb.call("PUT", f"/api/field/{field['id']}", {"display_name": label})
+            for col_id, info in grist[table["name"]].items():
+                by_ref[info.get("colRef")] = (table["name"], col_id)
+        fields = {(t["name"], f["name"]): f for t in meta.get("tables", []) for f in t.get("fields", [])}
+        currency, changes, shown_for_refs = False, 0, set()
+        for (table, name), field in fields.items():
+            info = grist.get(table, {}).get(name)
+            if not info:
+                continue
+            kind = str(info.get("type", "")).split(":")[0]
+            try:
+                options = json.loads(info.get("widgetOptions") or "{}")
+            except ValueError:
+                options = {}
+            wanted, semantic, settings = {}, None, {}
+            label = info.get("label")
+            if label and label != name and label != field.get("display_name"):
+                wanted["display_name"] = label
+            if kind in ("Numeric", "Int") and options.get("numMode") == "percent":
+                semantic = "type/Percentage"
+            elif kind in ("Numeric", "Int") and options.get("numMode") == "currency":
+                if not options.get("currency") and currency is False:
+                    currency = self.grist.default_currency(doc_id)
+                code = options.get("currency") or currency
+                if code:  # without a known currency, a plain number is better than the wrong symbol
+                    semantic, settings = "type/Currency", {"currency": code}
+            if semantic and field.get("semantic_type") != semantic:
+                wanted["semantic_type"] = semantic
+            merged = {**(field.get("settings") or {}), **settings}
+            if merged != (field.get("settings") or {}):
+                wanted["settings"] = merged
+            if wanted:
+                mb.call("PUT", f"/api/field/{field['id']}", wanted)
+                changes += 1
+            if kind == "Ref" and info.get("visibleCol"):
+                target = by_ref.get(info["visibleCol"])
+                shown = fields.get(target) if target else None
+                if shown and target[0] == str(info["type"])[4:]:
+                    # the database metadata does not carry this setting: ask for the field itself
+                    current = mb.call("GET", f"/api/field/{field['id']}").get("dimensions") or []
+                    current = current if isinstance(current, list) else [current]
+                    if not any(d.get("type") == "external" and d.get("human_readable_field_id") == shown["id"]
+                               for d in current):
+                        mb.call("POST", f"/api/field/{field['id']}/dimension",
+                                {"type": "external", "name": wanted.get("display_name") or field["display_name"],
+                                 "human_readable_field_id": shown["id"]})
+                        changes += 1
+                    if str(grist[target[0]][target[1]].get("type")) == "Text":
+                        shown_for_refs.add(target)
+        # the column Grist shows for a row is the row's name
+        for key in shown_for_refs:
+            if fields[key].get("semantic_type") in (None, "type/Category"):
+                mb.call("PUT", f"/api/field/{fields[key]['id']}", {"semantic_type": "type/Name"})
+                changes += 1
+        if changes:
+            log.info("~ database %s: %d labels, formats and reference displays applied", db_id, changes)
+        return changes
 
     # ---- loop --------------------------------------------------------------------------------------------------
 

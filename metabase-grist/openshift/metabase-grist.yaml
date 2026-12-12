@@ -75,7 +75,7 @@ spec:
             # a database's URL, and the key would follow. Must match GRIST_URL_FOR_METABASE of the sync service.
             - {name: MB_GRIST_ALLOWED_URLS, value: "http://grist:8484"}
             - {name: MB_WRITABLE_PATHS, value: NONE}
-            # Grist DateTime columns are shown in this time zone.
+            # Time zone of Metabase's relative date filters ("today", "this month").
             - {name: TZ, value: Europe/Paris}
             - {name: MB_LOAD_SAMPLE_CONTENT, value: "false"}
             - {name: JAVA_OPTS, value: "-XX:MaxRAMPercentage=75"}

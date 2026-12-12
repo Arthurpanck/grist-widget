@@ -10,21 +10,19 @@
   * Snapshots live in `MB_GRIST_CACHE_DIR`; those not refreshed for `MB_GRIST_CACHE_MAX_AGE_HOURS` are deleted.
   * Each query opens its own short-lived SQLite connection on the current snapshot, so a refreshed snapshot is seen at
     once (a pooled connection would keep reading the replaced file).
-  * Sync describes the document from Grist's metadata (`_grist_Tables`, `_grist_Tables_column`) instead of SQLite's
-    schema: internal tables and helper columns are hidden, Grist dates (stored as Unix seconds) become dates,
-    references become foreign keys, and labels and formulas become field descriptions."
+  * The snapshot is not the .grist file itself but an ordinary SQLite database rebuilt from it (`normalize!`): only
+    the user's tables and columns, Grist dates (Unix seconds) as dates in each column's time zone, booleans, empty
+    references and unusable cells as NULL, references as foreign keys.
+  * Sync describes it with Grist's column order, labels and formulas."
   (:require
    [clojure.java.io :as io]
    [clojure.java.jdbc :as jdbc]
    [clojure.string :as str]
    [metabase.driver :as driver]
-   [metabase.driver-api.core :as driver-api]
    [metabase.driver.sql-jdbc.connection :as sql-jdbc.conn]
    [metabase.driver.sql-jdbc.execute :as sql-jdbc.execute]
    [metabase.driver.sql-jdbc.sync :as sql-jdbc.sync]
-   [metabase.driver.sql.query-processor :as sql.qp]
    [metabase.driver.sqlite]
-   [metabase.util.honey-sql-2 :as h2x]
    [metabase.util.json :as json]
    [metabase.util.log :as log])
   (:import
@@ -35,7 +33,8 @@
    (java.nio.file CopyOption Files StandardCopyOption)
    (java.security MessageDigest)
    (java.sql Connection DriverManager PreparedStatement ResultSet ResultSetMetaData Types)
-   (java.time Duration Instant LocalDate OffsetDateTime ZoneOffset)))
+   (java.time Duration Instant ZoneId)
+   (java.time.zone ZoneOffsetTransition ZoneRules)))
 
 (set! *warn-on-reflection* true)
 
@@ -182,14 +181,15 @@
         (.executeUpdate stmt "CREATE TABLE _grist_Tables (id INTEGER PRIMARY KEY, tableId TEXT)")
         (.executeUpdate stmt (str "CREATE TABLE _grist_Tables_column (id INTEGER PRIMARY KEY, parentId INTEGER,"
                                   " parentPos NUMERIC, colId TEXT, type TEXT, label TEXT, isFormula INTEGER,"
-                                  " formula TEXT, description TEXT)")))
+                                  " formula TEXT, description TEXT, visibleCol INTEGER)")))
       (doseq [[table-pos table] (map-indexed vector tables)
               :let [table-id ^String (get table "id")
                     path     (str "/tables/" (URLEncoder/encode table-id "UTF-8"))
                     columns  (some-> (api-json src (str path "/columns")) (get "columns"))
                     records  (when columns (some-> (api-json src (str path "/records")) (get "records")))]
-              ;; a table the user cannot read is left out entirely
-              :when (some? records)
+              ;; a table the user cannot read is left out entirely, and so is a summary table
+              :when (and (some? records)
+                         (not-any? #(= "table.getSummarySourceGroup(rec)" (get-in % ["fields" "formula"])) columns))
               :let [seen    (into #{} (mapcat #(keys (get % "fields"))) records)
                     ;; only columns the records actually carry: a column hidden by an access rule never appears
                     columns (cond->> columns (seq records) (filter #(contains? seen (get % "id"))))
@@ -205,11 +205,12 @@
           (.setObject ps 2 table-id)
           (.executeUpdate ps))
         (with-open [^PreparedStatement ps (.prepareStatement
-                                           conn "INSERT INTO _grist_Tables_column VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)")]
+                                           conn "INSERT INTO _grist_Tables_column VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")]
           (doseq [[i c] (map-indexed vector columns)
                   :let [f (get c "fields")]]
-            (doseq [[j v] (map-indexed vector [(inc table-pos) i (get c "id") (get f "type") (get f "label")
-                                               (if (get f "isFormula") 1 0) (get f "formula") (get f "description")])]
+            (doseq [[j v] (map-indexed vector [(get f "colRef") (inc table-pos) i (get c "id") (get f "type")
+                                               (get f "label") (if (get f "isFormula") 1 0) (get f "formula")
+                                               (get f "description") (get f "visibleCol")])]
               (.setObject ps (inc j) v))
             (.executeUpdate ps)))
         (with-open [^PreparedStatement ps (.prepareStatement
@@ -222,6 +223,185 @@
             (.addBatch ps))
           (.executeBatch ps)))
       (.commit conn))))
+
+;;; A clean copy for Metabase. A .grist file is Grist's working storage, not a database meant to be queried: dates are
+;;; Unix seconds, an empty reference is 0, a cell may hold text in a numeric column or a pickled Python error, and the
+;;; user's tables sit among Grist's own. The snapshot Metabase reads is rebuilt from it as an ordinary SQLite
+;;; database: the user's tables only, with real dates, booleans, NULLs and foreign keys.
+
+(defn- q [^Connection conn ^String sql]
+  (jdbc/query {:connection conn} [sql]))
+
+(defn- utc-offset-sql
+  "SQL giving the UTC offset (seconds) of time zone `zone` at the Unix time `expr`, for times between `lo` and `hi`:
+  SQLite only knows the server's own time zone."
+  [^String zone lo hi ^String expr]
+  (try
+    (let [^ZoneRules rules (.getRules (ZoneId/of zone))
+          hi        (long (Math/ceil (double hi)))
+          offset-at (fn [^Instant at] (.getTotalSeconds (.getOffset rules at)))]
+      (loop [^Instant at (Instant/ofEpochSecond (long (Math/floor (double lo))))
+             branches    []]
+        (let [^ZoneOffsetTransition transition (.nextTransition rules at)]
+          (if (and transition (<= (.toEpochSecond transition) hi) (< (count branches) 500))
+            (recur (.getInstant transition) (conj branches [(.toEpochSecond transition) (offset-at at)]))
+            (if (empty? branches)
+              (str (offset-at at))
+              (str "CASE"
+                   (apply str (for [[until offset] branches] (str " WHEN " expr " < " until " THEN " offset)))
+                   " ELSE " (offset-at at) " END"))))))
+    (catch Exception _ "0")))
+
+(defn- column-plan
+  "How a Grist column is copied: `{:sql-type ..., :expr ..., :references ...}`, or nil when it is left out.
+  `expr` reads the raw table under the alias `s`."
+  [^Connection conn {:keys [table col type visible]} {:keys [doc-zone published columns-by-id]}]
+  (let [[kind arg] (str/split (str type) #":" 2)
+        c          (str "s." (quote-id col))
+        from       (str " FROM raw." (quote-id table) " s")
+        number?    (str "typeof(" c ") IN ('integer', 'real')")
+        as-text    (str "CASE WHEN typeof(" c ") IN ('null', 'blob') THEN NULL ELSE CAST(" c " AS TEXT) END")
+        as-number  (str "CASE WHEN " number? " THEN " c " END")
+        items      (fn [item-sql]
+                     (str "CASE WHEN typeof(" c ") = 'text' AND json_valid(" c ") THEN (" item-sql ") END"))]
+    (case kind
+      ("Text" "Choice") {:sql-type "TEXT", :expr as-text}
+      "Numeric"         {:sql-type "REAL", :expr as-number}
+      "Int"             {:sql-type "INTEGER", :expr as-number}
+      "Bool"            {:sql-type "BOOLEAN", :expr (str "CASE WHEN " number? " THEN " c " != 0 END")}
+      ;; midnight UTC of the day
+      "Date"            {:sql-type "DATE", :expr (str "CASE WHEN " number? " THEN date(" c ", 'unixepoch') END")}
+      ;; wall-clock time in the column's own time zone, as Grist shows it
+      "DateTime"        (let [{:keys [lo hi]} (first (q conn (str "SELECT min(" c ") AS lo, max(" c ") AS hi" from
+                                                                  " WHERE " number?)))
+                              zone   (or (not-empty arg) (not-empty doc-zone) "UTC")
+                              offset (if lo (utc-offset-sql zone lo hi c) "0")]
+                          {:sql-type "DATETIME"
+                           :expr     (str "CASE WHEN " number? " THEN datetime(" c " + (" offset "), 'unixepoch') END")})
+      ;; an empty reference is 0 in Grist
+      "Ref"             (cond-> {:sql-type "INTEGER"
+                                 :expr     (str "CASE WHEN typeof(" c ") = 'integer' AND " c " > 0 THEN " c " END")}
+                          (contains? published arg) (assoc :references arg))
+      ;; lists are JSON arrays: shown as "a, b", references by the column Grist shows for them
+      "ChoiceList"      {:sql-type "TEXT"
+                         :expr     (items (str "SELECT group_concat(j.value, ', ') FROM json_each(" c ") j"))}
+      "RefList"         (let [shown (get columns-by-id visible)]
+                          {:sql-type "TEXT"
+                           :expr     (items
+                                      (if (and shown (= arg (:table shown))
+                                               (contains? #{"Text" "Choice" "Numeric" "Int"} (:type shown)))
+                                        (str "SELECT group_concat(CAST(p." (quote-id (:col shown)) " AS TEXT), ', ')"
+                                             " FROM json_each(" c ") j JOIN raw." (quote-id arg) " p ON p.id = j.value")
+                                        (str "SELECT group_concat(j.value, ', ') FROM json_each(" c ") j")))})
+      "Attachments"     nil
+      ;; "Any" is what Grist gives a formula column by default: a number column when it only holds numbers
+      "Any"             (let [{:keys [numbers texts]}
+                              (first (q conn (str "SELECT sum(" number? ") AS numbers,"
+                                                  " sum(typeof(" c ") = 'text' AND " c " != '') AS texts" from)))]
+                          (if (and (pos? (or numbers 0)) (zero? (or texts 0)))
+                            {:sql-type "REAL", :expr as-number}
+                            {:sql-type "TEXT", :expr as-text}))
+      {:sql-type "TEXT", :expr as-text})))
+
+(def ^:private metadata-ddl
+  ["CREATE TABLE _grist_Tables (id INTEGER PRIMARY KEY, tableId TEXT)"
+   (str "CREATE TABLE _grist_Tables_column (id INTEGER PRIMARY KEY, parentId INTEGER, parentPos NUMERIC, colId TEXT,"
+        " type TEXT, label TEXT, isFormula INTEGER, formula TEXT, description TEXT)")])
+
+(defn- hidden-table?
+  "Grist's own tables kept in a document's table list: imports in progress, the document tour."
+  [^String table-id]
+  (or (str/blank? table-id)
+      (str/starts-with? table-id "GristHidden_")
+      (contains? #{"GristDocTour" "GristDocTutorial"} table-id)))
+
+(defn- untouched-table?
+  "The empty table Grist puts in every new document, left as it was: no row, and no column given a type or a formula."
+  [^Connection conn ^String table columns]
+  (and (every? #(and (= "Any" (:type %)) (str/blank? (:formula %))) columns)
+       (zero? (:n (first (q conn (str "SELECT count(*) AS n FROM raw." (quote-id table))))))))
+
+(defn- normalize!
+  "Write to `clean` the database Metabase will read, from the raw Grist document `raw`."
+  [^File raw ^File clean]
+  (with-open [conn (DriverManager/getConnection (str "jdbc:sqlite:" (.getAbsolutePath clean)))]
+    (with-open [stmt (.createStatement conn)]
+      (.execute stmt "PRAGMA journal_mode = OFF")
+      (.execute stmt "PRAGMA synchronous = OFF")
+      (.execute stmt (str "ATTACH DATABASE '" (str/replace (.getAbsolutePath raw) "'" "''") "' AS raw")))
+    (let [meta-cols  (memoize
+                      (fn [table] (into #{} (map :name) (q conn (str "PRAGMA raw.table_info('" table "')")))))
+          optional   (fn [available col fallback] (if (contains? available col) (str "c." col) fallback))
+          raw-tables (into #{} (map :name) (q conn "SELECT name FROM raw.sqlite_master WHERE type = 'table'"))
+          tcols      (meta-cols "_grist_Tables")
+          ccols      (meta-cols "_grist_Tables_column")
+          doc-zone   (when (contains? raw-tables "_grist_DocInfo")
+                       (:timezone (first (q conn "SELECT timezone FROM raw._grist_DocInfo"))))
+          tables     (for [{:keys [id table_id summary]}
+                           (q conn (str "SELECT c.id AS id, c.tableId AS table_id, "
+                                        (optional tcols "summarySourceTable" "0") " AS summary"
+                                        " FROM raw._grist_Tables c ORDER BY c.id"))
+                           ;; a summary table repeats, grouped, the rows of another table
+                           :when (and (not (hidden-table? table_id))
+                                      (contains? #{nil 0} summary)
+                                      (contains? raw-tables table_id))]
+                       {:id id, :table table_id})
+          table-of   (into {} (map (juxt :id :table)) tables)
+          columns    (for [{:keys [parent col] :as column}
+                           (q conn (str "SELECT c.id AS id, c.parentId AS parent, c.parentPos AS pos, c.colId AS col,"
+                                        " c.type AS type, c.label AS label, c.isFormula AS is_formula,"
+                                        " c.formula AS formula, " (optional ccols "description" "NULL") " AS description, "
+                                        (optional ccols "visibleCol" "0") " AS visible"
+                                        " FROM raw._grist_Tables_column c ORDER BY c.parentId, c.parentPos, c.id"))
+                           :let [table (table-of parent)]
+                           :when (and table
+                                      (not (str/blank? col))
+                                      (not (str/starts-with? col "gristHelper_"))
+                                      (not (contains? #{"ManualSortPos" "PositionNumber"} (:type column)))
+                                      (contains? (meta-cols table) col))]
+                       (assoc column :table table))
+          untouched  (into #{} (for [{:keys [table]} tables
+                                     :when (untouched-table? conn table (filter #(= table (:table %)) columns))]
+                                 table))
+          tables     (remove #(contains? untouched (:table %)) tables)
+          columns    (remove #(contains? untouched (:table %)) columns)
+          context    {:doc-zone      doc-zone
+                      :published     (set (map :table tables))
+                      :columns-by-id (into {} (map (juxt :id #(select-keys % [:table :col :type]))) columns)}
+          planned    (for [column columns
+                           :let [plan (column-plan conn column context)]
+                           :when plan]
+                       (merge column plan))]
+      (.setAutoCommit conn false)
+      (with-open [stmt (.createStatement conn)]
+        (doseq [ddl metadata-ddl]
+          (.executeUpdate stmt ddl))
+        (doseq [{:keys [id table]} tables
+                :let [cols (filter #(= table (:table %)) planned)]]
+          (.executeUpdate stmt (str "CREATE TABLE " (quote-id table) " (id INTEGER PRIMARY KEY"
+                                    (apply str (for [{:keys [col sql-type references]} cols]
+                                                 (str ", " (quote-id col) " " sql-type
+                                                      (when references
+                                                        (str " REFERENCES " (quote-id references) " (id)")))))
+                                    ")"))
+          (.executeUpdate stmt (str "INSERT INTO " (quote-id table) " SELECT s.id"
+                                    (apply str (for [{:keys [expr]} cols] (str ", " expr)))
+                                    " FROM raw." (quote-id table) " s"))
+          (with-open [^PreparedStatement ps (.prepareStatement conn "INSERT INTO _grist_Tables VALUES (?, ?)")]
+            (.setObject ps 1 id)
+            (.setObject ps 2 table)
+            (.executeUpdate ps))))
+      (with-open [^PreparedStatement ps (.prepareStatement
+                                         conn "INSERT INTO _grist_Tables_column VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")]
+        (doseq [{:keys [id parent pos col type label is_formula formula description]} planned]
+          (doseq [[i v] (map-indexed vector [id parent pos col type label is_formula formula description])]
+            (.setObject ps (inc (int i)) v))
+          (.addBatch ps))
+        (.executeBatch ps))
+      (.commit conn)
+      (.setAutoCommit conn true))
+    (with-open [stmt (.createStatement conn)]
+      (.execute stmt "DETACH DATABASE raw"))))
 
 (defonce ^:private refreshed-at (atom {}))
 
@@ -251,17 +431,22 @@
             (log/infof "Grist snapshot purged: %s" (.getPath f))))))))
 
 (defn- fetch-snapshot! [src ^File target]
-  (let [tmp (File/createTempFile "grist-" ".part" (cache-dir))]
+  (let [raw (File/createTempFile "grist-" ".raw.part" (cache-dir))
+        tmp (File/createTempFile "grist-" ".part" (cache-dir))]
     (try
       (case (:kind src)
-        :api     (download! src tmp)
-        :records (do (.delete tmp) (build-from-records! src tmp)))
-      (when-not (sqlite-file? tmp)
+        :api     (download! src raw)
+        :records (do (.delete raw) (build-from-records! src raw)))
+      (when-not (sqlite-file? raw)
         (throw (ex-info "La réponse de Grist n'est pas un document SQLite." {:status-code 400})))
+      (.delete tmp)
+      (normalize! raw tmp)
       ;; atomic: queries running on the previous snapshot keep reading it until they close their connection
       (Files/move (.toPath tmp) (.toPath target)
                   (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING StandardCopyOption/ATOMIC_MOVE]))
-      (finally (.delete tmp)))))
+      (finally
+        (.delete raw)
+        (.delete tmp)))))
 
 (defn- held?
   "A database created with `hold` shows an empty document. Metabase opens a new database to the \"All Users\"
@@ -278,10 +463,8 @@
         (.delete f)
         (with-open [conn (DriverManager/getConnection (str "jdbc:sqlite:" (.getAbsolutePath f)))
                     stmt (.createStatement conn)]
-          (.executeUpdate stmt "CREATE TABLE _grist_Tables (id INTEGER PRIMARY KEY, tableId TEXT)")
-          (.executeUpdate stmt (str "CREATE TABLE _grist_Tables_column (id INTEGER PRIMARY KEY, parentId INTEGER,"
-                                    " parentPos NUMERIC, colId TEXT, type TEXT, label TEXT, isFormula INTEGER,"
-                                    " formula TEXT, description TEXT)")))))
+          (doseq [ddl metadata-ddl]
+            (.executeUpdate stmt ddl)))))
     (.getPath f)))
 
 (defn- ensure-snapshot!
@@ -369,6 +552,9 @@
 
 ;;; -------------------------------------------------- Sync ------------------------------------------------------
 
+;; The snapshot is an ordinary SQLite database (see `normalize!`), described here from the two metadata tables kept in
+;; it rather than from SQLite's schema alone: Grist's column order, labels, formulas and choices are only there.
+
 (defn- query [driver database sql]
   (sql-jdbc.execute/do-with-connection-with-options
    driver database nil
@@ -376,47 +562,22 @@
      (jdbc/query {:connection conn} [sql]))))
 
 (defn- grist-columns
-  "Grist's description of every user column, in the order Grist shows them."
+  "Grist's description of every published column, in the order Grist shows them."
   [driver database]
-  (let [has-description? (some #(= "description" (:name %))
-                               (query driver database "PRAGMA table_info('_grist_Tables_column')"))]
-    (query driver database
-           (str "SELECT t.tableId AS table_id, c.colId AS col_id, c.type AS type, c.label AS label,"
-                " c.isFormula AS is_formula, c.formula AS formula"
-                (if has-description? ", c.description AS description" ", NULL AS description")
-                " FROM _grist_Tables_column c JOIN _grist_Tables t ON t.id = c.parentId"
-                " WHERE c.colId NOT LIKE 'gristHelper\\_%' ESCAPE '\\' AND c.type NOT IN ('ManualSortPos', 'PositionNumber')"
-                " ORDER BY t.tableId, c.parentPos, c.id"))))
+  (query driver database
+         (str "SELECT t.tableId AS table_id, c.colId AS col_id, c.type AS type, c.label AS label,"
+              " c.isFormula AS is_formula, c.formula AS formula, c.description AS description"
+              " FROM _grist_Tables_column c JOIN _grist_Tables t ON t.id = c.parentId"
+              " ORDER BY t.tableId, c.parentPos, c.id")))
 
 (defmethod driver/describe-database* :grist
   [driver database]
-  {:tables (set (for [{:keys [table_id]} (query driver database "SELECT tableId AS table_id FROM _grist_Tables")
-                      :when (not (str/blank? table_id))]
+  {:tables (set (for [{:keys [table_id]} (query driver database "SELECT tableId AS table_id FROM _grist_Tables")]
                   {:name table_id, :schema nil, :description nil}))})
 
-(defn- grist-type->field
-  "Metabase base type, semantic type and coercion for a Grist column type."
-  [^String grist-type]
-  (let [kind (first (str/split grist-type #":" 2))]
-    (case kind
-      "Text"        {:base-type :type/Text}
-      "Choice"      {:base-type :type/Text, :semantic-type :type/Category}
-      "Numeric"     {:base-type :type/Float}
-      "Int"         {:base-type :type/Integer}
-      "Bool"        {:base-type :type/Boolean}
-      ;; Unix seconds at midnight UTC
-      "Date"        {:base-type :type/Integer, :effective-type :type/Instant
-                     :coercion-strategy :Coercion/UNIXSeconds->DateTime}
-      ;; Unix seconds, possibly fractional
-      "DateTime"    {:base-type :type/Decimal, :effective-type :type/Instant
-                     :coercion-strategy :Coercion/UNIXSeconds->DateTime}
-      "Ref"         {:base-type :type/Integer}
-      ("RefList" "ChoiceList" "Attachments")
-      {:base-type :type/Text, :semantic-type :type/SerializedJSON}
-      "Id"          {:base-type :type/Integer}
-      "Blob"        {:base-type :type/*}
-      ;; "Any": formula results of any type, mostly text
-      {:base-type :type/Text})))
+(def ^:private sql-type->base-type
+  {"TEXT" :type/Text, "REAL" :type/Float, "INTEGER" :type/Integer, "BOOLEAN" :type/Boolean
+   "DATE" :type/Date, "DATETIME" :type/DateTime})
 
 (defn- field-comment [{:keys [label col_id is_formula formula description]}]
   (some->> [(when (and (not (str/blank? label)) (not= label col_id)) label)
@@ -428,28 +589,37 @@
 
 (defmethod driver/describe-table :grist
   [driver database {table-name :name}]
-  (let [cols (filter #(= table-name (:table_id %)) (grist-columns driver database))]
+  (let [sql-types (into {} (map (juxt :name #(str/upper-case (str (:type %)))))
+                        (query driver database (str "PRAGMA table_info(" (quote-id table-name) ")")))
+        cols      (filter #(and (= table-name (:table_id %)) (contains? sql-types (:col_id %)))
+                          (grist-columns driver database))]
     {:name   table-name
      :schema nil
-     :fields (set (cons {:name "id", :database-type "Id", :base-type :type/Integer, :pk? true
+     :fields (set (cons {:name "id", :database-type "INTEGER", :base-type :type/Integer, :pk? true
                          :semantic-type :type/PK, :database-position 0}
                         (map-indexed
                          (fn [i {:keys [col_id type] :as col}]
-                           (merge {:name              col_id
-                                   :database-type     type
-                                   :database-position (inc i)}
-                                  (grist-type->field type)
-                                  (when-let [comment (field-comment col)]
-                                    {:field-comment comment})))
+                           (let [sql-type (get sql-types col_id)]
+                             (merge {:name              col_id
+                                     :database-type     sql-type
+                                     :base-type         (get sql-type->base-type sql-type :type/Text)
+                                     :database-position (inc i)}
+                                    (when (= "Choice" type)
+                                      {:semantic-type :type/Category})
+                                    (when-let [comment (field-comment col)]
+                                      {:field-comment comment}))))
                          cols)))}))
 
 (defmethod driver/describe-table-indexes :grist [_driver _database _table] nil)
 
 (defmethod driver/describe-fks :grist
   [driver database & {:keys [table-names]}]
-  (let [wanted (some-> table-names set)]
-    (for [{:keys [table_id col_id type]} (grist-columns driver database)
+  (let [wanted  (some-> table-names set)
+        columns (grist-columns driver database)
+        tables  (set (map :table_id columns))]
+    (for [{:keys [table_id col_id type]} columns
           :when (and (str/starts-with? type "Ref:")
+                     (contains? tables (subs type 4))
                      (or (nil? wanted) (contains? wanted table_id)))]
       {:fk-table-name  table_id, :fk-table-schema nil, :fk-column-name col_id
        :pk-table-name  (subs type 4), :pk-table-schema nil, :pk-column-name "id"})))
@@ -458,47 +628,13 @@
   [& args]
   (apply sql-jdbc.sync/post-filtered-active-tables args))
 
-;;; ------------------------------------------------ Time zone ---------------------------------------------------
-
-;; Grist stores a DateTime as Unix seconds (UTC). SQLite's `datetime(x, 'unixepoch')` gives UTC wall time, and
-;; Metabase cannot shift SQLite results to its report time zone, so 20:00 in Paris showed as 19:00. DateTime columns
-;; are converted to the server's time zone instead (the `TZ` environment variable of the Metabase container). Date
-;; columns hold midnight UTC and must not be shifted. Both use the same coercion, and the SQL processor does not
-;; tell `unix-timestamp->honeysql` which column it converts, hence the dynamic var.
-
-(def ^:private ^:dynamic *datetime-column?* false)
-
-(defmethod sql.qp/->honeysql [:grist :field]
-  [driver [_field _options id-or-name :as clause]]
-  (let [database-type (when (integer? id-or-name)
-                        (:database-type (driver-api/field (driver-api/metadata-provider) id-or-name)))]
-    (binding [*datetime-column?* (boolean (some-> database-type str (str/starts-with? "DateTime")))]
-      ((get-method sql.qp/->honeysql [:sqlite :field]) driver clause))))
-
-(defmethod sql.qp/unix-timestamp->honeysql [:grist :seconds]
-  [_driver _precision expr]
-  (-> (if *datetime-column?*
-        [:datetime expr (h2x/literal "unixepoch") (h2x/literal "localtime")]
-        [:datetime expr (h2x/literal "unixepoch")])
-      (h2x/with-database-type-info "datetime")))
-
 ;;; --------------------------------------------- Reading results ------------------------------------------------
 
-;; Grist stores Date and DateTime values as Unix seconds. Its Date columns are declared DATE in SQLite, which
-;; sqlite-jdbc would read as *milliseconds* (1970-01-21...). Native SQL queries select these columns directly.
-(defn- grist-temporal [^ResultSet rs ^ResultSetMetaData rsmeta ^Integer i parent-thunk]
-  (let [obj (.getObject rs i)]
-    (if (number? obj)
-      (let [instant (Instant/ofEpochMilli (Math/round (* 1000.0 (double obj))))]
-        (if (= "DATE" (str/upper-case (str (.getColumnTypeName rsmeta i))))
-          (LocalDate/ofInstant instant ZoneOffset/UTC)
-          (OffsetDateTime/ofInstant instant ZoneOffset/UTC)))
-      (parent-thunk))))
-
-(doseq [jdbc-type [Types/DATE Types/TIMESTAMP]]
-  (defmethod sql-jdbc.execute/read-column-thunk [:grist jdbc-type]
-    [driver ^ResultSet rs ^ResultSetMetaData rsmeta ^Integer i]
-    (let [parent (get-method sql-jdbc.execute/read-column-thunk [:sqlite jdbc-type])
-          parent-thunk (parent driver rs rsmeta i)]
-      (fn []
-        (grist-temporal rs rsmeta i parent-thunk)))))
+;; SQLite has no boolean type: a BOOLEAN column holds 0 or 1, and Metabase would show these numbers.
+(defmethod sql-jdbc.execute/read-column-thunk [:grist Types/BOOLEAN]
+  [_driver ^ResultSet rs ^ResultSetMetaData _rsmeta ^Integer i]
+  (fn []
+    (let [v (.getObject rs i)]
+      (if (number? v)
+        (not (zero? (long v)))
+        v))))
