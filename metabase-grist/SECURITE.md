@@ -52,7 +52,7 @@ Les guides de Metabase et la plupart des retours d'expérience convergent sur la
 | Pratique habituelle | Application ici |
 |---|---|
 | **Une identité dédiée, jamais le compte d'une personne**, pour pouvoir la révoquer, la faire tourner et l'auditer séparément | Un **compte de service Grist** (voir §3), et non la clé API d'un collaborateur |
-| **Lecture seule, moindre privilège** : seulement les données nécessaires | Le compte de service est **lecteur** des seuls documents à analyser. Le connecteur ne fait que des lectures et ouvre l'instantané en lecture seule |
+| **Lecture seule, moindre privilège** : seulement les données nécessaires | Le connecteur ne fait que des lectures et ouvre l'instantané en lecture seule. Le compte de service, lui, est propriétaire de l'équipe (choix assumé, voir §3) : sa clé se protège comme un mot de passe d'administration |
 | **Ne pas faire porter la BI par la base de production** : réplica ou base d'analyse | L'instantané local joue ce rôle : les requêtes Metabase ne touchent jamais le document vivant (sans cela, `SQLITE_BUSY` côté Grist) |
 | **Secrets hors du code et chiffrés au repos** | Clés dans des Secrets OpenShift, idéalement alimentés par Vault via External Secrets Operator. `MB_ENCRYPTION_SECRET_KEY` chiffre les détails de connexion, dont la clé Grist, dans la base de Metabase |
 | **Rotation** | Le compte de service a une **date d'expiration** et une clé régénérable (`POST /api/service-accounts/:id/apikey`). Il suffit ensuite de mettre à jour la base dans Metabase |
@@ -63,14 +63,28 @@ Les guides de Metabase et la plupart des retours d'expérience convergent sur la
 ## 3. L'identité Grist utilisée par Metabase (testé)
 
 **Avec le service de publication** (README §3), un seul compte suffit : un compte Grist ordinaire, par exemple
-`metabase-lecteur`, ajouté à l'espace d'équipe avec le rôle **Lecteur**. Constaté :
+`metabase-service`, ajouté à l'espace d'équipe avec le rôle **Propriétaire**.
 
-| Test avec la clé de ce compte | Résultat |
-|---|---|
-| Lister et télécharger les documents de l'équipe | 200 pour tous ceux qui héritent des droits de l'équipe |
-| Document ou dossier dont l'héritage est coupé (« privé ») | **403** : le document n'est pas publié, ou est retiré de Metabase au passage suivant. Pour le publier quand même, son propriétaire le partage en lecteur au compte |
-| Voir qui a accès à un document | Il ne voit que lui-même, d'où la lecture des propriétaires dans PostgreSQL (§1) |
-| Écrire dans un document | 403 |
+Pourquoi propriétaire et non lecteur : dans un espace d'équipe dont les documents brident les lecteurs par des
+règles d'accès, Grist refuse à un lecteur le téléchargement du document entier. Les deux rôles ont été essayés :
+
+| | Compte lecteur de l'équipe | Compte propriétaire de l'équipe (retenu) |
+|---|---|---|
+| Documents sans règle d'accès | Publiés | Publiés |
+| Documents dont les règles brident les lecteurs | **Non publiés** (403), sauf permission spéciale ajoutée document par document | **Publiés** sans réglage |
+| Documents privés (héritage coupé) | Non publiés | Non publiés |
+| Si la clé fuit | Lecture des documents de l'équipe | **Modification, suppression et partage de tous les documents de l'équipe** |
+
+La contrepartie est donc la puissance de la clé. Trois protections :
+
+1. **`MB_GRIST_ALLOWED_URLS` sur Metabase** (par exemple `http://grist:8484`). La clé est enregistrée dans chaque
+   base Metabase, et un administrateur Metabase peut modifier l'adresse d'une base. Constaté sans ce réglage : la
+   clé est envoyée au serveur indiqué. Avec ce réglage : la modification est refusée, rien n'est envoyé.
+2. `MB_ENCRYPTION_SECRET_KEY` sur Metabase : la clé est chiffrée dans sa base et l'API ne la renvoie jamais.
+3. Le Secret du service et celui de Metabase réservés aux exploitants ; une rotation régulière.
+
+Le service retire toujours ce compte de la liste des propriétaires : un compte Metabase qui porterait son e-mail
+ne reçoit aucun document (testé).
 
 Sa clé est stockée, chiffrée, dans chaque base Metabase créée par le service. Pour la changer : générer la nouvelle
 clé dans Grist, mettre à jour le Secret, redémarrer le service ; il réécrit la clé dans toutes les bases qu'il gère.
@@ -113,10 +127,12 @@ Le connecteur ne peut donc pas faire fuiter une donnée protégée par une règl
 sur un document déjà publié par le service : dès qu'une règle restrictive est ajoutée, Metabase répond « Grist a
 répondu 403 » à l'actualisation suivante et la copie locale est supprimée.
 
-Pour qu'un tel document reste publié à ses propriétaires, son propriétaire ajoute dans les règles d'accès la
-permission spéciale « copier tout le document » (`*SPECIAL:FullCopies`) pour le compte lecteur
-(`user.Email == "metabase-lecteur@…"`). Testé : le téléchargement repasse à 200 et la base Metabase répond de
-nouveau. Les propriétaires voyant de toute façon tout le document, rien n'est exposé en plus.
+Avec un compte de service propriétaire de l'équipe (§3), ces documents sont téléchargés en entier et publiés à
+leurs seuls propriétaires, qui voient de toute façon tout le document dans Grist. Testé : une table cachée aux
+non-propriétaires est lue dans Metabase par la propriétaire du document, et refusée (403) à un éditeur.
+
+Avec un compte simple lecteur, l'autre voie est la permission spéciale « copier tout le document »
+(`*SPECIAL:FullCopies`) donnée au compte dans les règles du document (testé aussi).
 
 Pour montrer un tel document à d'autres que ses propriétaires, trois options :
 
@@ -135,7 +151,8 @@ une règle sert à protéger une donnée, il faut cacher aussi les colonnes qui 
 
 ## 5. En résumé pour OpenShift
 
-1. Créer dans Grist le compte `metabase-lecteur` et l'ajouter à l'espace d'équipe avec le rôle Lecteur.
+1. Créer dans Grist le compte `metabase-service` et l'ajouter à l'espace d'équipe avec le rôle Propriétaire.
+   Régler `MB_GRIST_ALLOWED_URLS` sur Metabase.
 2. Créer le rôle PostgreSQL `grist_metabase_ro` (`sync/grist-db-role.sql`) sur la base de Grist.
 3. Créer dans Metabase une clé API du groupe Administrateurs, réservée au service de publication.
 4. Ranger ces trois secrets dans le Secret `metabase-grist`, alimenté par Vault et External Secrets Operator si
@@ -144,8 +161,9 @@ une règle sert à protéger une donnée, il faut cacher aussi les colonnes qui 
    et le service de publication ; le service n'accepte aucune connexion entrante.
 6. Dans Metabase : connexion LDAP, comptes administrateurs peu nombreux, partage public et intégration désactivés.
    Les droits par document sont posés par le service, pas à la main.
-7. Le service de publication est le composant le plus sensible : il détient une clé d'administration Metabase. Son
-   image, son Secret et son namespace se protègent comme ceux de Metabase lui-même.
+7. Le service de publication est le composant le plus sensible : il détient une clé d'administration Metabase et
+   la clé d'un propriétaire de l'équipe Grist. Son image, son Secret et son namespace se protègent comme ceux de
+   Metabase lui-même.
 
 ## 6. Un utilisateur qui ne voit qu'une partie d'un document (Metabase open source, testé)
 

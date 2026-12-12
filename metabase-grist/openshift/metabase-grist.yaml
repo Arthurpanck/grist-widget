@@ -10,7 +10,7 @@
 #       oc new-build --name grist-metabase-sync --binary --strategy docker \
 #         --build-arg PYTHON_IMAGE=registry.access.redhat.com/ubi9/python-312
 #       oc start-build grist-metabase-sync --from-dir=sync --follow
-#   - in Grist: a "reader" account, added to the team site with the role Viewer, and its API key (profile page)
+#   - in Grist: a service account, added to the team site with the role Owner, and its API key (profile page)
 #   - in Grist's PostgreSQL: the read-only role of sync/grist-db-role.sql
 #       psql ... -v role_password="'...'" -f sync/grist-db-role.sql
 #   - in Metabase: an API key of the Administrators group (Admin > Authentication > API keys)
@@ -18,7 +18,7 @@
 #       oc create secret generic metabase-grist \
 #         --from-literal=mb-db-pass=... \
 #         --from-literal=mb-encryption-secret-key="$(openssl rand -base64 32)" \
-#         --from-literal=grist-reader-api-key=... \
+#         --from-literal=grist-service-api-key=... \
 #         --from-literal=grist-db-dsn='postgresql://grist_metabase_ro:...@grist-db:5432/grist' \
 #         --from-literal=metabase-api-key=...
 #
@@ -71,6 +71,9 @@ spec:
             - {name: MB_GRIST_CACHE_DIR, value: /grist-cache}
             # Only the snapshot cache may be opened as a SQLite file; nothing may be written.
             - {name: MB_READABLE_PATHS, value: /grist-cache}
+            # The only Grist the driver may send the service account's key to: a Metabase administrator can edit
+            # a database's URL, and the key would follow. Must match GRIST_URL_FOR_METABASE of the sync service.
+            - {name: MB_GRIST_ALLOWED_URLS, value: "http://grist:8484"}
             - {name: MB_WRITABLE_PATHS, value: NONE}
             # Grist DateTime columns are shown in this time zone.
             - {name: TZ, value: Europe/Paris}
@@ -149,7 +152,7 @@ spec:
             # "effective": direct owners and team/workspace owners; "direct": owners named on the document only
             - {name: OWNERS, value: "effective"}
             - name: GRIST_API_KEY
-              valueFrom: {secretKeyRef: {name: metabase-grist, key: grist-reader-api-key}}
+              valueFrom: {secretKeyRef: {name: metabase-grist, key: grist-service-api-key}}
             - name: GRIST_DB_DSN
               valueFrom: {secretKeyRef: {name: metabase-grist, key: grist-db-dsn}}
             - name: METABASE_API_KEY

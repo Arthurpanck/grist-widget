@@ -4,8 +4,9 @@
 Metabase (open source) lets only administrators add a database, and gives rights per group. This service does both
 on behalf of the users, with no action from them. At every pass it
 
-  1. lists the documents of the team site that a *viewer* Grist account can read (Grist REST API). A document its
-     owner made private is not listed, so it never reaches Metabase;
+  1. lists the documents of the team site that its Grist service account can read (Grist REST API). The account
+     is an owner of the team site, so that it can download documents whose access rules restrict what viewers
+     read. A document cut off from the team's rights ("private") is not listed, so it never reaches Metabase;
   2. reads who owns each of them in Grist's home database (read-only PostgreSQL role, five tables, see
      grist-db-role.sql). Grist stores inheritance (team -> workspace -> document) as nested groups, so the owners of
      a document are the members of its "owners" group and of the groups nested in it;
@@ -21,7 +22,8 @@ Environment (all required unless a default is given):
   GRIST_URL                  Grist as seen from this service, e.g. http://grist:8484
   GRIST_URL_FOR_METABASE     Grist as seen from Metabase (default: GRIST_URL)
   GRIST_ORG                  the team site: its domain ("equipe") or numeric id
-  GRIST_API_KEY              API key of the viewer account; it is stored in each Metabase database
+  GRIST_API_KEY              API key of the service account; it is stored in each Metabase database, so set
+                             MB_GRIST_ALLOWED_URLS on Metabase: the driver then sends it to that Grist only
   GRIST_DB_DSN               postgresql://grist_metabase_ro:...@grist-db:5432/grist
   METABASE_URL               e.g. http://metabase:3000
   METABASE_API_KEY           a Metabase API key of the Administrators group
@@ -138,10 +140,17 @@ def http(method, url, headers, body=None, timeout=120):
 
 
 class Grist:
-    """The team site as the viewer account sees it."""
+    """The team site as the service account sees it."""
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
+        self._email = None
+
+    def account_email(self):
+        """E-mail of the service account (lower case)."""
+        if self._email is None:
+            self._email = (self.get("/api/profile/user").get("email") or "").lower()
+        return self._email
 
     def get(self, path):
         return http("GET", self.cfg.grist_url + path, {"Authorization": "Bearer " + self.cfg.grist_key})
@@ -311,6 +320,10 @@ class Reconciler:
         for doc_id, doc in docs.items():
             doc["id"] = doc_id
         owners = grist_owners(cfg, list(docs))
+        # The service account owns the whole team site: it is never an owner to let into Metabase.
+        service_account = self.grist.account_email()
+        for emails in owners.values():
+            emails.discard(service_account)
         summary["readable_docs"] = len(docs)
 
         # 2. What Metabase has.
@@ -378,7 +391,7 @@ class Reconciler:
                         dbs[doc_id] = db
                         summary["created"] += 1
             except HttpError as e:
-                # Typically: the document has access rules that keep a viewer from reading all of it.
+                # Typically: the service account is not an owner and access rules keep it from reading all of the document.
                 self.retry_after[doc_id] = now + 3600
                 summary["skipped"] += 1
                 log.warning("cannot publish %r (%s), next try in an hour: %s", doc["name"], doc_id, e)
@@ -458,7 +471,7 @@ class Reconciler:
                         summary["errors"] += 1
                         log.error("membership not added: %s", e)
 
-        # 7. Upkeep of published documents: names, the reader key, schema syncs, labels.
+        # 7. Upkeep of published documents: names, the service account's key, schema syncs, labels.
         self.sync_budget = 5
         for doc_id, db in dbs.items():
             if doc_id not in docs:
@@ -530,7 +543,7 @@ class Reconciler:
         return True
 
     def key_id(self):
-        """Tells which reader key a database was given (Metabase never returns the key itself)."""
+        """Tells which Grist key a database was given (Metabase never returns the key itself)."""
         return hashlib.sha256(self.cfg.grist_key.encode()).hexdigest()[:12]
 
     def details(self, doc_id, hold=False):
@@ -575,7 +588,7 @@ class Reconciler:
                          what=f"~ sync of database {db['id']} (edited)")
                 self.seen_update[doc_id] = doc["updated_at"]
             except HttpError as e:
-                # Typically the document was deleted or closed to the reader since this pass listed it.
+                # Typically the document was deleted or closed to the service account since this pass listed it.
                 log.warning("schema sync of %r (%s) refused, retried later: %s", doc["name"], doc_id, e)
             self.synced_at[doc_id] = now
             self.labels_pending.add(db["id"])

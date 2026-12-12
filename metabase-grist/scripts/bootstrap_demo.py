@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Prepare the local stack (docker compose) for grist-metabase-sync, and show the steps to do by hand elsewhere.
 
-  1. Grist: a "reader" account, viewer of the team site, and its API key.
+  1. Grist: a service account, owner of the team site, and its API key.
   2. Grist's PostgreSQL: the read-only role of sync/grist-db-role.sql.
   3. Metabase: first admin account (if none), an API key of the Administrators group, sample database removed.
   4. Writes the three secrets to .env, read by `docker compose --profile sync up -d sync`.
 
-Needs GRIST_TEST_LOGIN=1 on Grist (test stacks only): in production the reader account is created through your
+Needs GRIST_TEST_LOGIN=1 on Grist (test stacks only): in production the service account is created through your
 login system, and its key copied from its Grist profile page.
 
     python3 scripts/bootstrap_demo.py
@@ -28,7 +28,7 @@ GRIST = E.get("GRIST_URL", "http://localhost:8484").rstrip("/")
 MB = E.get("METABASE_URL", "http://localhost:3000").rstrip("/")
 TEAM = E.get("GRIST_TEAM", "equipe")
 GRIST_ADMIN = E.get("GRIST_DEFAULT_EMAIL", "admin@example.com")
-READER = E.get("GRIST_READER_EMAIL", "metabase-lecteur@example.com")
+READER = E.get("GRIST_SERVICE_EMAIL", "metabase-service@example.com")
 MB_ADMIN = E.get("METABASE_ADMIN_EMAIL", "admin@example.com")
 MB_PASSWORD = E.get("METABASE_ADMIN_PASSWORD", "Metabase-Demo-2026!")
 
@@ -79,14 +79,14 @@ def main():
     wait(GRIST + "/status", "Grist")
     wait(MB + "/api/health", "Metabase")
 
-    # 1. Grist reader account
+    # 1. Grist service account: an owner of the team, to download documents whose rules restrict viewers
     admin = grist_session(GRIST_ADMIN)
     orgs = call(admin, "GET", f"{GRIST}/api/orgs")
     if not any(o.get("domain") == TEAM for o in orgs):
         raise SystemExit(f"no team site {TEAM!r} in Grist: {[o.get('domain') for o in orgs]}")
     reader_key = grist_api_key(grist_session(READER))
-    call(admin, "PATCH", f"{GRIST}/api/orgs/{TEAM}/access", {"delta": {"users": {READER: "viewers"}}})
-    print(f"Grist: {READER} is a viewer of team {TEAM!r}")
+    call(admin, "PATCH", f"{GRIST}/api/orgs/{TEAM}/access", {"delta": {"users": {READER: "owners"}}})
+    print(f"Grist: {READER} is an owner of team {TEAM!r}")
 
     # 2. read-only PostgreSQL role
     db_pass = secrets.token_urlsafe(24)
@@ -125,9 +125,9 @@ def main():
     kept = []
     if os.path.exists(path):
         kept = [line for line in open(path).read().splitlines()
-                if line.split("=", 1)[0] not in ("GRIST_READER_API_KEY", "SYNC_DB_PASS", "METABASE_API_KEY")]
+                if line.split("=", 1)[0] not in ("GRIST_SERVICE_API_KEY", "SYNC_DB_PASS", "METABASE_API_KEY")]
     with open(path, "w") as f:
-        f.write("\n".join(kept + [f"GRIST_READER_API_KEY={reader_key}", f"SYNC_DB_PASS={db_pass}",
+        f.write("\n".join(kept + [f"GRIST_SERVICE_API_KEY={reader_key}", f"SYNC_DB_PASS={db_pass}",
                                   f"METABASE_API_KEY={mb_key}"]) + "\n")
     os.chmod(path, 0o600)
     print(f"secrets written to {path}\nnext: docker compose --profile sync up -d sync")

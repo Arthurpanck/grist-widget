@@ -38,7 +38,7 @@ Il s'agit d'un pilote Metabase qui hérite du pilote SQLite intégré (`driver/s
 - **Il ne lit jamais le document vivant.** Il travaille sur un instantané local, rafraîchi au plus toutes les
   `refresh-seconds` secondes, obtenu de l'une de deux façons :
   - **Mode API** (par défaut) : `GET /api/docs/:docId/download?nohistory=true` avec la clé API d'un compte
-    lecteur. Il n'y a aucun volume partagé, cela fonctionne avec le stockage S3 de Grist et cela traverse le réseau
+    Grist. Il n'y a aucun volume partagé, cela fonctionne avec le stockage S3 de Grist et cela traverse le réseau
     du cluster.
   - **Mode « règles Grist »** (case *Appliquer les règles d'accès Grist de ce compte*) : la copie est reconstruite
     depuis l'API `/records`, que Grist filtre avec les règles du compte de la clé (lignes, colonnes, tables). La
@@ -90,7 +90,8 @@ autres propriétaires du document) le voit. S'il rend le document privé dans Gr
 
 **Ce que fait le service**, à chaque passage (toutes les `SYNC_INTERVAL_SECONDS`, 60 s par défaut) :
 
-1. Il liste les documents de l'espace d'équipe lisibles par un compte Grist **lecteur de l'équipe** (API REST).
+1. Il liste les documents de l'espace d'équipe avec un **compte de service Grist, propriétaire de l'équipe**
+   (API REST). Ce rôle lui permet de télécharger aussi les documents dont les règles d'accès brident les lecteurs.
 2. Il lit qui en est propriétaire dans la base PostgreSQL de Grist, avec un rôle en lecture seule limité à cinq
    tables (`sync/grist-db-role.sql`), sans accès aux clés API ni aux noms de documents. Grist range l'héritage
    équipe → dossier → document sous forme de groupes emboîtés : la requête suit cette chaîne.
@@ -147,7 +148,7 @@ docker compose --profile sync up -d sync
 ```
 
 Dans l'ordre : le pilote (`plugins/grist.metabase-driver.jar`), puis Grist (:8484) et Metabase (:3000) avec leurs
-bases PostgreSQL, puis les comptes et secrets (compte lecteur Grist, rôle PostgreSQL en lecture seule, admin et clé
+bases PostgreSQL, puis les comptes et secrets (compte de service Grist, rôle PostgreSQL en lecture seule, admin et clé
 API Metabase, écrits dans `.env`), enfin le service.
 
 Si Docker Hub vous limite (erreur 429), préfixez les commandes `docker compose` par
@@ -181,7 +182,8 @@ Deployment du service de publication et les NetworkPolicy. Rien ne demande de SC
   image se construit dans le cluster à partir du dossier `sync/` (commandes en tête du manifeste) ;
 - la version de Metabase est épinglée (`v0.65.7.3`).
 
-Préparation, une fois : créer dans Grist le compte lecteur et l'ajouter à l'équipe avec le rôle Lecteur ; créer le
+Préparation, une fois : créer dans Grist le compte de service et l'ajouter à l'équipe avec le rôle Propriétaire ;
+indiquer à Metabase le seul Grist autorisé (`MB_GRIST_ALLOWED_URLS`) ; créer le
 rôle PostgreSQL (`sync/grist-db-role.sql`) ; créer une clé API Metabase du groupe Administrateurs ; ranger ces trois
 secrets dans le Secret `metabase-grist`.
 
@@ -219,19 +221,24 @@ mais ses requêtes échouent (voir plus bas).
 **Autres vérifications faites à la main :**
 
 - Propriétaires lus dans PostgreSQL contre réponse de Grist : 16 documents, 0 écart (`tests/owners_test.py`).
-- Document rendu privé, repartagé au compte lecteur, propriétaire ajouté puis rétrogradé, renommé, mis à la
-  corbeille : chaque changement appliqué au passage suivant.
-- Règle d'accès restrictive ajoutée sur un document publié : Metabase répond « Grist a répondu 403 » à
-  l'actualisation suivante et supprime sa copie. Avec la permission « copier tout le document » donnée au compte
-  lecteur, la base répond de nouveau.
+- Document rendu privé, propriétaire ajouté puis rétrogradé, renommé, mis à la corbeille : chaque changement
+  appliqué au passage suivant.
+- Document dont une règle cache une table aux non-propriétaires (compte de service propriétaire de l'équipe) :
+  publié en 15 s sans aucun réglage ; sa propriétaire et un propriétaire de l'équipe lisent la table dans
+  Metabase ; un éditeur du document, à qui Grist la refuse, reçoit 403 dans Metabase aussi.
+- Même document avec un compte de service simple lecteur (première version) : Grist refuse le téléchargement,
+  Metabase répond « Grist a répondu 403 » et supprime sa copie.
+- Détournement de la clé : un administrateur Metabase qui redirige une base vers un autre serveur y faisait
+  envoyer la clé du compte de service (constaté). Avec `MB_GRIST_ALLOWED_URLS`, la modification est refusée et
+  rien n'est envoyé.
+- Un compte Metabase qui porterait l'e-mail du compte de service ne reçoit aucun document.
 - Utilisateur dont le compte Metabase est créé après son document : base visible 6 s plus tard.
 - Pannes : Grist arrêté, base de Grist arrêtée, Metabase arrêté. À chaque fois le passage échoue sans rien
   modifier dans Metabase, et le service reprend seul (12 s, 18 s, 45 s après le retour).
-- Changement de la clé du compte lecteur : l'ancienne clé est refusée (401), le service s'arrête de modifier ;
+- Changement de la clé du compte de service : l'ancienne clé est refusée (401), le service s'arrête de modifier ;
   relancé avec la nouvelle clé, il la réécrit dans les 19 bases et les lectures reprennent aussitôt.
-- Compte lecteur retiré de l'équipe par erreur : le passage échoue, aucune base n'est supprimée. **Mais Grist
-  efface alors ses invitations sur les documents privés** : une fois le compte remis, ces documents (3 dans
-  l'essai) restent marqués inaccessibles jusqu'à ce que leur propriétaire réinvite le compte.
+- Compte de service retiré de l'équipe par erreur : le passage échoue, aucune base n'est supprimée ; tout
+  reprend quand il est remis.
 - Suppression des bases inaccessibles à l'échéance (`ORPHAN_DELETE_AFTER_DAYS=0`) : 6 bases et leurs groupes
   supprimés, rien d'autre touché. Deux exemplaires du service tournaient en même temps pendant cet essai.
 - Base ajoutée à la main par un administrateur : les groupes créés par le service n'y ont aucun droit.
@@ -258,7 +265,7 @@ passage ; vider 100 groupes prenait 60 s (un appel par membre).
 ## 7. Sécurité
 
 Voir **[SECURITE.md](SECURITE.md)** : ce que le service lit dans la base PostgreSQL de Grist et avec quel rôle,
-pourquoi Metabase lui-même ne doit jamais y accéder, le compte lecteur, le comportement face aux règles d'accès
+pourquoi Metabase lui-même ne doit jamais y accéder, le compte de service, le comportement face aux règles d'accès
 fines, les secrets, les NetworkPolicy et les pièges des droits Metabase.
 
 ## 8. Limites connues et avis
@@ -273,18 +280,21 @@ Ce qu'il faut savoir avant de décider :
    « Nos analyses » devient invisible aux non-administrateurs dès le premier passage.** `SHARED_COLLECTIONS=untouched`
    désactive cette fermeture, et rouvre le risque.
 2. **Délai de retrait = intervalle entre deux passages** (60 s par défaut), plus la durée de vie de la copie pour
-   un document dont le compte lecteur perd l'accès. **Si le service est arrêté ou en échec, les droits Metabase
+   un document dont le compte de service perd l'accès. **Si le service est arrêté ou en échec, les droits Metabase
    restent figés** : aucun n'est ajouté, mais aucun n'est retiré non plus. Surveillez `/healthz` (la sonde du
    manifeste redémarre le pod) et alertez sur un échec qui dure.
-3. **Ne retirez pas le compte lecteur de l'équipe Grist**, même brièvement : ses invitations sur les documents
-   privés seraient perdues.
+3. **Le compte de service est propriétaire de l'équipe Grist** : sa clé permet de modifier et de supprimer tous
+   les documents de l'équipe. Elle est enregistrée (chiffrée) dans chaque base Metabase. Réglez
+   `MB_GRIST_ALLOWED_URLS` sur Metabase, sinon un administrateur Metabase peut se la faire envoyer ; protégez le
+   Secret et faites tourner la clé comme un mot de passe d'administration.
 4. **Les administrateurs Metabase voient toutes les bases.** Les propriétaires de l'équipe Grist aussi (ils sont
    propriétaires par héritage) ; `OWNERS=direct` les exclut.
 5. **Un propriétaire peut toujours rediffuser ses données** (export, question placée dans une collection qu'un
    administrateur a ouverte). Comme dans Grist.
-6. **Documents avec règles d'accès** : publiés seulement si le compte lecteur a la permission « copier tout le
-   document ». Les règles ne sont pas reproduites dans Metabase : les propriétaires voient tout, comme dans Grist.
-7. **Documents privés** (héritage coupé) : non publiés tant que le compte lecteur n'y est pas invité.
+6. **Documents avec règles d'accès** : publiés en entier à leurs propriétaires. Les règles ne sont pas
+   reproduites dans Metabase : un lecteur ou un éditeur bridé par des règles n'a rien dans Metabase.
+7. **Documents privés** (héritage de l'équipe coupé) : non publiés, même un propriétaire de l'équipe ne les voit
+   pas.
 8. **Une base Metabase par document.** Pas de jointure entre documents dans l'éditeur graphique.
 9. **Particularités Grist** : booléens en 1/0 ; référence vide à `0` et non `NULL` ; listes de choix en JSON ; noms
    de tables = identifiants Grist ; en SQL natif les `DateTime` restent en secondes.
@@ -295,7 +305,7 @@ Ce qu'il faut savoir avant de décider :
    une seule version de Metabase entre 0.50 et 0.65 a cassé une fonction de ce type.
 11. **Copie complète à chaque actualisation.** Un document de 50 400 lignes pèse 3,4 Mo et se télécharge en 0,2 s.
     Au-delà de quelques centaines de Mo, préférez une réplication vers PostgreSQL.
-12. **La clé du compte lecteur circule en HTTP entre les pods.** Passez par la route HTTPS de Grist
+12. **La clé du compte de service circule en HTTP entre les pods.** Passez par la route HTTPS de Grist
     (`GRIST_URL_FOR_METABASE`) ou un service mesh si la politique de l'entreprise l'exige.
 13. **Côté Grist sur OpenShift, indépendamment du connecteur** : sous UID aléatoire, Grist exécute les formules
     sans sandbox. À traiter avec l'équipe plateforme.

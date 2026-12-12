@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The property the whole setup must hold: in Metabase, a user can query a Grist document if and only if Grist says
-they own it (and the reader account can read it).
+they own it (and the service account can read it).
 
 For every test user (tests/lab.py adduser ...), the oracle is Grist's own answer through that user's session
 (`access == "owners"` in the workspace listing), never the SQL query the sync service uses. Each user then tries,
@@ -25,8 +25,8 @@ MANAGED = "grist-metabase-sync"
 
 
 def reader_docs():
-    """{doc_id: name} for what the reader account can read in full in the team site."""
-    key = lab.dotenv()["GRIST_READER_API_KEY"]
+    """{doc_id: name} for what the service account can read in full in the team site."""
+    key = lab.dotenv()["GRIST_SERVICE_API_KEY"]
     status, workspaces = lab.request(urllib.request.build_opener(), "GET",
                                      f"{lab.GRIST}/api/orgs/{lab.TEAM}/workspaces",
                                      headers={"Authorization": "Bearer " + key})

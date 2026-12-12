@@ -47,7 +47,7 @@ dans Metabase. `admin` est propriétaire de l'équipe Grist et administrateur Me
 Types de colonnes : `Text`, `Numeric`, `Int`, `Bool`, `Date`, `DateTime:Europe/Paris`, `Choice`, `ChoiceList`,
 `Ref:<Table>`, `RefList:<Table>`, `Attachments`, `Any`. Les dates sont des secondes Unix.
 
-Le compte lecteur du service est `metabase-lecteur@example.com` (lecteur de l'équipe).
+Le compte de service est `metabase-service@example.com` (propriétaire de l'équipe).
 
 ## Aide-mémoire Metabase (`lab.py mb <nom> MÉTHODE chemin [json]`)
 

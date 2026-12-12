@@ -91,6 +91,8 @@ services:
       MB_GRIST_CACHE_DIR: /tmp/metabase-grist
       # Metabase may only open SQLite files under this directory.
       MB_READABLE_PATHS: /tmp/metabase-grist
+      # The only Grist the driver may send an API key to (a Metabase administrator can edit a database's URL).
+      MB_GRIST_ALLOWED_URLS: http://grist:8484
       MB_WRITABLE_PATHS: NONE
       # Grist DateTime values are shown in this time zone.
       TZ: ${TZ:-Europe/Paris}
@@ -114,7 +116,7 @@ services:
       GRIST_URL: http://grist:8484
       GRIST_ORG: ${GRIST_TEAM:-equipe}
       # Key of the Grist account that is a *viewer* of the team site (written to .env by bootstrap_demo.py).
-      GRIST_API_KEY: ${GRIST_READER_API_KEY:-}
+      GRIST_API_KEY: ${GRIST_SERVICE_API_KEY:-}
       # Read-only role limited to the five tables that say who owns which document (sync/grist-db-role.sql).
       GRIST_DB_DSN: postgresql://grist_metabase_ro:${SYNC_DB_PASS:-}@grist-db:5432/grist
       METABASE_URL: http://metabase:3000

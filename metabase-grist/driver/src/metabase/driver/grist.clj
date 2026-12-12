@@ -66,6 +66,18 @@
   (let [digest (.digest (MessageDigest/getInstance "SHA-256") (.getBytes s StandardCharsets/UTF_8))]
     (apply str (map #(format "%02x" (bit-and % 0xff)) (take 12 digest)))))
 
+(defn- allowed-grist-urls
+  "The Grist servers this Metabase may talk to, from MB_GRIST_ALLOWED_URLS (comma-separated), or nil for any.
+  The API key stored with a database is sent to its Grist URL, and a Metabase administrator can edit that URL:
+  without this list an administrator could have the key sent to a server of their own."
+  []
+  (some->> (System/getenv "MB_GRIST_ALLOWED_URLS")
+           (#(str/split % #","))
+           (map #(str/replace (str/trim %) #"/+$" ""))
+           (remove str/blank?)
+           seq
+           set))
+
 (defn- source
   "The document `details` describe: `{:kind :api|:records, :url ..., :doc-id ..., :api-key ...}`."
   [{:keys [grist-url doc-id api-key respect-access-rules]}]
@@ -73,10 +85,15 @@
     (throw (ex-info "Indiquez l'URL du serveur Grist." {:status-code 400})))
   (when (str/blank? doc-id)
     (throw (ex-info "Indiquez l'identifiant du document Grist." {:status-code 400})))
-  {:kind    (if (contains? #{true "true"} respect-access-rules) :records :api)
-   :url     (str/replace (str/trim grist-url) #"/+$" "")
-   :doc-id  (str/trim doc-id)
-   :api-key (some-> api-key str/trim not-empty)})
+  (let [url (str/replace (str/trim grist-url) #"/+$" "")]
+    (when-let [allowed (allowed-grist-urls)]
+      (when-not (contains? allowed url)
+        (throw (ex-info (str "Ce serveur Grist n'est pas autorisé pour ce Metabase (MB_GRIST_ALLOWED_URLS) : " url)
+                        {:status-code 400}))))
+    {:kind    (if (contains? #{true "true"} respect-access-rules) :records :api)
+     :url     url
+     :doc-id  (str/trim doc-id)
+     :api-key (some-> api-key str/trim not-empty)}))
 
 (defn- snapshot-file
   "One snapshot per document, mode *and API key*: two Metabase databases on the same document with different keys (so
