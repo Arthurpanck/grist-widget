@@ -228,6 +228,34 @@ Deux réglages rendent Metabase plus lisible pour les utilisateurs (constatés l
   collègue voie un document, ajoutez-le comme propriétaire dans Grist. Un nouveau document apparaît en une
   minute environ. »
 
+### Pièces jointes : les sortir des documents, côté Grist
+
+Grist range par défaut les fichiers joints dans le document lui-même. Metabase ne les conserve ni ne les affiche,
+mais ils voyagent alors avec le fichier à chaque téléchargement. Le connecteur ne s'en occupe pas : c'est Grist
+qui les range ailleurs, avec son stockage externe des pièces jointes. Un document réglé ainsi se télécharge
+léger, sans rien changer au connecteur.
+
+1. **Le stockage.** Grist utilise pour cela le stockage objet (S3, MinIO) déjà configuré pour les versions des
+   documents ; `GRIST_EXTERNAL_ATTACHMENTS_MODE` doit rester à sa valeur par défaut, `snapshots`.
+2. **Le réglage est propre à chaque document** (*Paramètres du document → Stockage des pièces jointes →
+   Externe*, puis transfert des fichiers existants). Grist n'a pas de réglage global. Pour l'appliquer à tout
+   l'espace d'équipe, `scripts/externalize_attachments.py` le fait document par document avec la clé d'un
+   propriétaire : sans `--apply` il indique seulement où chaque document range ses fichiers, `--doc ID` le limite à
+   un document pour un premier essai. Il peut être relancé à tout moment, par exemple chaque mois pour les
+   documents créés entre-temps. Il ne fait pas partie du connecteur, qui reste en lecture seule sur Grist.
+3. **Un plafond pour les nouveaux documents.** `GRIST_MAX_INTERNAL_ATTACHMENTS_BYTES`, sur le serveur Grist,
+   refuse qu'un document resté en stockage interne dépasse ce poids de fichiers joints : son propriétaire doit
+   alors passer en stockage externe. À partir de 50 Mo (`GRIST_ATTACHMENTS_THRESHOLD_MB`), Grist le lui recommande
+   de lui-même.
+
+À voir avec l'équipe qui exploite Grist : un document n'emporte plus ses fichiers dans son `.grist`, donc les
+sauvegardes doivent inclure le stockage objet. Grist ouvre chaque document que le script traite (deux à trois
+minutes en mémoire) : lancez-le hors des heures chargées, avec sa pause de 20 s entre deux documents.
+
+Essayé sur le banc avec Grist 1.7.22 et son stockage de test (pas un vrai S3) : un document portant 15 Mo de
+fichiers joints passe de 15,9 Mo à 0,17 Mo au téléchargement ; un fichier ajouté ensuite va directement dehors ;
+les fichiers déplacés restent lisibles depuis Grist ; une seconde exécution du script ne change rien.
+
 ## 6. Essais du service
 
 Banc local : Grist (espace d'équipe, base PostgreSQL), Metabase v0.65.7.3, le service en conteneur avec un passage
@@ -411,10 +439,9 @@ Ce qu'il faut savoir avant de décider :
 7. **Documents privés** (héritage de l'équipe coupé) : non publiés, même un propriétaire de l'équipe ne les voit
    pas.
 8. **Une base Metabase par document.** Pas de jointure entre documents dans l'éditeur graphique.
-9. **Ce qui ne passe pas dans Metabase** : les pièces jointes (elles n'apparaissent pas, mais leurs fichiers sont
-   stockés dans le document et donc transférés à chaque téléchargement : un document chargé de pièces jointes
-   lourdes et souvent modifié coûte du réseau et du disque, pas de mémoire) ; les tables de synthèse (à refaire
-   avec *Résumer*) ;
+9. **Ce qui ne passe pas dans Metabase** : les pièces jointes (elles n'apparaissent pas ; tant qu'un document les
+   garde en stockage interne, leurs fichiers voyagent avec lui à chaque téléchargement, ce qui coûte du réseau et
+   du disque : passez-les en stockage externe, §5) ; les tables de synthèse (à refaire avec *Résumer*) ;
    les listes (`ChoiceList`, `RefList`) arrivent en texte « a, b », filtrables par « contient » mais pas une valeur
    par ligne ; les noms de tables sont les identifiants Grist ; une formule sans type qui renvoie une date arrive
    en texte : donnez-lui le type Date dans Grist. Après un changement de version du pilote, lancez *Synchroniser
