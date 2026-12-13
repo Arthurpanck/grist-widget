@@ -78,8 +78,8 @@
            set))
 
 (defn- source
-  "The document `details` describe: `{:kind :api|:records, :url ..., :doc-id ..., :api-key ...}`."
-  [{:keys [grist-url doc-id api-key respect-access-rules]}]
+  "The document `details` describe: `{:kind :api|:rows|:records, :url ..., :doc-id ..., :api-key ...}`."
+  [{:keys [grist-url doc-id api-key respect-access-rules skip-attachments]}]
   (when (str/blank? grist-url)
     (throw (ex-info "Indiquez l'URL du serveur Grist." {:status-code 400})))
   (when (str/blank? doc-id)
@@ -89,7 +89,10 @@
       (when-not (contains? allowed url)
         (throw (ex-info (str "Ce serveur Grist n'est pas autorisé pour ce Metabase (MB_GRIST_ALLOWED_URLS) : " url)
                         {:status-code 400}))))
-    {:kind    (if (contains? #{true "true"} respect-access-rules) :records :api)
+    {:kind    (cond
+                (contains? #{true "true"} respect-access-rules) :records
+                (contains? #{true "true"} skip-attachments)     :rows
+                :else                                           :api)
      :url     url
      :doc-id  (str/trim doc-id)
      :api-key (some-> api-key str/trim not-empty)}))
@@ -127,9 +130,11 @@
                    (subs (str body) 0 (min 300 (count (str body)))))
            {:status-code 400, :grist-status status}))
 
-(defn- download! [{:keys [doc-id] :as src} ^File dest]
+(defn- download!
+  "Grist's copy of the document, without its history; with `template?`, without its rows nor its attached files."
+  [{:keys [doc-id] :as src} ^File dest template?]
   (let [^HttpResponse response (.send ^HttpClient @http-client
-                                      (grist-request src "/download?nohistory=true&template=false")
+                                      (grist-request src (str "/download?nohistory=true&template=" (boolean template?)))
                                       (HttpResponse$BodyHandlers/ofFile (.toPath dest)))]
     (when-not (= 200 (.statusCode response))
       (let [body (try (slurp dest) (catch Exception _ ""))]
@@ -223,6 +228,70 @@
             (.addBatch ps))
           (.executeBatch ps)))
       (.commit conn))))
+
+;;; The document without its attached files. Attached files are stored inside the .grist file and Metabase has no use
+;;; for them, but Grist has no download that leaves only them out. So: Grist's copy without rows (a few hundred kB:
+;;; the exact schema and all of Grist's metadata, no file), then the rows of each table read by pages through Grist's
+;;; SQL endpoint, which returns the values exactly as the file stores them. The result is the file Grist would have
+;;; sent, minus the files. The price: Grist has to open the document (it usually is open: a refresh follows an edit).
+
+(def ^:private rows-page-size 20000)
+
+(defn- sql-rows
+  "The rows `sql` selects, as maps of raw SQLite values, or `:slow` when Grist interrupted the statement (it allows
+  each one second)."
+  [{:keys [doc-id] :as src} ^String sql]
+  (let [^HttpResponse response (.send ^HttpClient @http-client
+                                      (grist-request src (str "/sql?q=" (URLEncoder/encode sql "UTF-8")))
+                                      (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
+        status (.statusCode response)]
+    (cond
+      (= 200 status)                                              (mapv #(get % "fields")
+                                                                        (get (json/decode (.body response)) "records"))
+      (and (= 400 status) (str/includes? (.body response) "interrupt")) :slow
+      :else                                                       (throw (grist-error status doc-id (.body response))))))
+
+(defn- raw-value
+  "A value of the SQL endpoint as SQLite stores it: a blob comes as `{\"type\": \"Buffer\", \"data\": [...]}`."
+  [v]
+  (cond
+    (map? v)                (byte-array (map unchecked-byte (get v "data")))
+    (instance? BigInteger v) (.doubleValue ^BigInteger v)
+    (instance? BigDecimal v) (.doubleValue ^BigDecimal v)
+    :else                   v))
+
+(defn- build-without-attachments! [src ^File dest]
+  (download! src dest true)
+  (when-not (sqlite-file? dest)
+    (throw (ex-info "La réponse de Grist n'est pas un document SQLite." {:status-code 400})))
+  (with-open [conn (DriverManager/getConnection (str "jdbc:sqlite:" (.getAbsolutePath dest)))]
+    (.setAutoCommit conn false)
+    (let [present (into #{} (map :name) (jdbc/query {:connection conn}
+                                                    ["SELECT name FROM sqlite_master WHERE type = 'table'"]))]
+      (doseq [{table :t} (jdbc/query {:connection conn} ["SELECT tableId AS t FROM _grist_Tables ORDER BY id"])
+              :when (and (not (str/blank? table)) (contains? present table))
+              :let [cols (mapv :name (jdbc/query {:connection conn} [(str "PRAGMA table_info(" (quote-id table) ")")]))]]
+        (with-open [^PreparedStatement ps (.prepareStatement
+                                           conn (str "INSERT INTO " (quote-id table)
+                                                     " (" (str/join ", " (map quote-id cols)) ") VALUES ("
+                                                     (str/join ", " (repeat (count cols) "?")) ")"))]
+          ;; pages by row id: a row added or removed meanwhile neither repeats nor shifts the next page
+          (loop [after 0, size rows-page-size]
+            (let [rows (sql-rows src (str "SELECT * FROM " (quote-id table) " WHERE id > " after
+                                          " ORDER BY id LIMIT " size))]
+              (cond
+                (= :slow rows) (if (> size 500)
+                                 (recur after (quot size 4))
+                                 (throw (ex-info (str "Grist met trop de temps à lire la table " table ".")
+                                                 {:status-code 400})))
+                (seq rows)     (do (doseq [row rows]
+                                     (doseq [[i col] (map-indexed vector cols)]
+                                       (.setObject ps (int (inc i)) (raw-value (get row col))))
+                                     (.addBatch ps))
+                                   (.executeBatch ps)
+                                   (when (= (count rows) size)
+                                     (recur (long (get (peek rows) "id")) size)))))))))
+    (.commit conn)))
 
 ;;; A clean copy for Metabase. A .grist file is Grist's working storage, not a database meant to be queried: dates are
 ;;; Unix seconds, an empty reference is 0, a cell may hold text in a numeric column or a pickled Python error, and the
@@ -451,7 +520,17 @@
         tmp (File/createTempFile "grist-" ".part" (cache-dir))]
     (try
       (case (:kind src)
-        :api     (download! src raw)
+        :api     (download! src raw false)
+        :rows    (try
+                   (build-without-attachments! src raw)
+                   (catch Throwable e
+                     ;; access refused or document gone: let it fail. Anything else (a Grist without the SQL
+                     ;; endpoint, a table too slow to read): the whole file, attached files included.
+                     (when (#{401 403 404} (:grist-status (ex-data e)))
+                       (throw e))
+                     (log/warnf e "Grist document %s could not be read without its attached files, downloading it whole"
+                                (:doc-id src))
+                     (download! src raw false)))
         :records (do (.delete raw) (build-from-records! src raw)))
       (when-not (sqlite-file? raw)
         (throw (ex-info "La réponse de Grist n'est pas un document SQLite." {:status-code 400})))
@@ -502,7 +581,7 @@
                   now     (System/currentTimeMillis)
                   last    (get @downloads k)]
               ;; with access rules applied, what the account sees can change without the document changing
-              (if (and version last (.exists target) (= :api (:kind src))
+              (if (and version last (.exists target) (contains? #{:api :rows} (:kind src))
                        (= version (:version last))
                        (< (- now (:at last)) max-unchecked-age-ms))
                 (swap! refreshed-at assoc k now)
@@ -551,7 +630,8 @@
   ((get-method sql-jdbc.conn/connection-details->spec :sqlite)
    :sqlite
    (-> details
-       (dissoc :grist-url :doc-id :api-key :refresh-seconds :respect-access-rules :hold :managed-by :key-id)
+       (dissoc :grist-url :doc-id :api-key :refresh-seconds :respect-access-rules :skip-attachments :hold :managed-by
+               :key-id)
        (assoc :db (if (held? details) (empty-snapshot!) (ensure-snapshot! details))
               :read-only? true))))
 

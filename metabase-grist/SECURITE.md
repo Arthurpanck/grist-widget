@@ -34,10 +34,11 @@ partages, et son API ne les montre qu'aux éditeurs et propriétaires de chaque 
 | Ce que le rôle peut faire (testé) | Résultat |
 |---|---|
 | Lire `acl_rules(doc_id, group_id)`, `groups(id, name)`, `group_groups`, `group_users`, `logins(user_id, email)` | Oui : c'est la chaîne « document → groupe propriétaires → groupes hérités → e-mails » |
-| Lire `users` (clés API), `secrets`, `docs` (noms des documents), toute autre colonne de `logins` | **Refusé** (`permission denied`) |
+| Lire `docs(id, usage)` : le nombre de lignes et le poids (données, pièces jointes) de chaque document | Oui : sert à ne pas transférer les pièces jointes lourdes (README §3) |
+| Lire `users` (clés API), `secrets`, les autres colonnes de `docs` (noms, options), toute autre colonne de `logins` | **Refusé** (`permission denied`) |
 | Écrire, créer une table, même en forçant une transaction en écriture | **Refusé** |
 
-Ce rôle voit donc des identifiants de documents et les adresses e-mail des membres, rien d'autre. La requête du
+Ce rôle voit donc des identifiants de documents, leur poids et les adresses e-mail des membres, rien d'autre. La requête du
 service a été comparée à la réponse de Grist (`/api/docs/:id/access`) sur 12 documents avec partages directs,
 hérités de l'équipe, hérités d'un dossier et héritage coupé : aucun écart (`tests/owners_test.py`). Elle dépend du
 schéma interne de Grist : rejouez ce test à chaque montée de version de Grist.

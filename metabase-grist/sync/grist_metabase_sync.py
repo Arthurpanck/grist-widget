@@ -45,6 +45,8 @@ Environment (all required unless a default is given):
   DATABASE_DESCRIPTION       its description in Metabase, from the same two fields (default: a sentence in French
                              saying that it is a Grist document, shown to its Grist owners)
   SCHEMA_SYNC_MIN_SECONDS    at most one Metabase schema sync per edited document in this time (default 60)
+  ATTACHMENTS_MAX_MB         a document whose attached files weigh more than this, and more than its data, is read
+                             without them (default 20; -1: always download documents whole)
   PORT                       health endpoint: /healthz, /status (default 8080; 0 to disable)
   DRY_RUN                    "true": log what would change, change nothing
 
@@ -122,6 +124,7 @@ class Config:
             raise SystemExit("SHARED_COLLECTIONS must be 'closed' or 'untouched'")
         self.orphan_days = int(env.get("ORPHAN_DELETE_AFTER_DAYS", "30"))
         self.schema_sync_min = int(env.get("SCHEMA_SYNC_MIN_SECONDS", "60"))
+        self.attachments_max = int(env.get("ATTACHMENTS_MAX_MB", "20"))
         self.port = int(env.get("PORT", "8080"))
         self.dry_run = flag("DRY_RUN")
         global NAME_FORMAT, DESCRIPTION_FORMAT
@@ -256,6 +259,25 @@ def grist_owners(cfg: Config, doc_ids):
     return owners
 
 
+def grist_sizes(cfg: Config, doc_ids):
+    """{doc_id: (bytes of data, bytes of attached files)} as Grist last recorded them in its home database, for the
+    documents it has measured. Attached files are stored inside the document and travel with every download."""
+    import psycopg
+
+    sizes = {}
+    if not doc_ids:
+        return sizes
+    with psycopg.connect(cfg.grist_dsn, connect_timeout=10, autocommit=True) as conn:
+        conn.execute("SET default_transaction_read_only = on")
+        for doc_id, usage in conn.execute("SELECT id, usage FROM docs WHERE id = ANY(%s)", (list(doc_ids),)):
+            try:
+                usage = json.loads(usage) if isinstance(usage, str) else usage
+                sizes[doc_id] = (int(usage["dataSizeBytes"]), int(usage["attachmentsSizeBytes"]))
+            except (TypeError, KeyError, ValueError):
+                continue
+    return sizes
+
+
 class Metabase:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -361,6 +383,8 @@ class Reconciler:
         self.sync_budget = 0       # schema syncs still allowed in the current pass
         self.present_budget = 0    # databases whose presentation may still be applied in the current pass
         self.structures = {}       # doc id -> (updatedAt, its structure), while its presentation is pending
+        self.sizes = {}            # doc id -> (bytes of data, bytes of attached files), from Grist's home database
+        self.switch_failed = {}    # doc id -> when Metabase last refused to read it with or without attached files
         self.status = {"last_success": None, "last_error": None, "passes": 0, "summary": {}}
 
     # ---- desired permissions -----------------------------------------------------------------------------------
@@ -393,6 +417,14 @@ class Reconciler:
         for doc_id, doc in docs.items():
             doc["id"] = doc_id
         owners = grist_owners(cfg, list(docs))
+        if cfg.attachments_max >= 0:
+            try:
+                self.sizes = grist_sizes(cfg, list(docs))
+            except Exception as e:  # noqa: BLE001 - a Grist that records no sizes: documents are downloaded whole
+                if self.sizes is not None:
+                    log.warning("sizes of documents not read from Grist's database, documents are downloaded whole:"
+                                " %s", e)
+                self.sizes = None
         # The service account owns the whole team site: it is never an owner to let into Metabase.
         service_account = self.grist.account_email()
         for emails in owners.values():
@@ -621,9 +653,27 @@ class Reconciler:
         """Tells which Grist key a database was given (Metabase never returns the key itself)."""
         return hashlib.sha256(self.cfg.grist_key.encode()).hexdigest()[:12]
 
-    def details(self, doc_id, hold=False):
+    def without_attachments(self, doc_id, current=False):
+        """Whether Metabase reads this document without its attached files (structure, then rows through Grist's SQL
+        endpoint) rather than downloading it whole. Worth it when the files are the bulk of the document: nothing of
+        them travels, but Grist has to open the document, which costs it memory in proportion to the data.
+        `current` is the present choice: it is only reversed once the sizes have clearly changed."""
+        limit, size = self.cfg.attachments_max, (self.sizes or {}).get(doc_id)
+        if limit < 0:
+            return False
+        if not size:
+            return current
+        data, files = size
+        if current:
+            return files > limit * 2**20 / 2 and files > data / 2
+        return files > limit * 2**20 and files > data
+
+    def details(self, doc_id, hold=False, skip_attachments=None):
+        if skip_attachments is None:
+            skip_attachments = self.without_attachments(doc_id)
         details = {"grist-url": self.cfg.grist_url_for_metabase, "doc-id": doc_id, "api-key": self.cfg.grist_key,
                    "refresh-seconds": self.cfg.refresh, "respect-access-rules": False,
+                   "skip-attachments": bool(skip_attachments),
                    "managed-by": MANAGED, "key-id": self.key_id(), "let-user-control-scheduling": True,
                    # The driver shows an empty document while this is true: Metabase opens a new database to
                    # "All Users" before this service can close it. (Metabase merges details: always send it.)
@@ -644,10 +694,26 @@ class Reconciler:
         if group and group["name"] != group_name(doc):
             mb.write("PUT", f"/api/permissions/group/{group['id']}", {"name": group_name(doc)},
                      what=f"~ group {group['id']} renamed {group_name(doc)!r}")
-        if (details.get("grist-url") != self.cfg.grist_url_for_metabase
+        reading = bool(details.get("skip-attachments"))
+        skip = self.without_attachments(doc_id, reading)
+        if skip != reading and now - self.switch_failed.get(doc_id, 0) < 3600:
+            skip = reading
+        if skip != reading:
+            data, files = self.sizes[doc_id]
+            try:
+                mb.write("PUT", f"/api/database/{db['id']}", {"details": self.details(doc_id, skip_attachments=skip)},
+                         what=f"~ database {db['id']}: now read {'without its attached files' if skip else 'whole'}"
+                              f" ({files / 2**20:.0f} MB of attached files, {data / 2**20:.0f} MB of data)")
+            except HttpError as e:
+                # Metabase reads the document at once to check the new settings and gives up after 10 seconds: a
+                # very large document stays as it is, and is not tried again at every pass.
+                self.switch_failed[doc_id] = now
+                log.warning("database %s keeps its way of reading %r, tried again in an hour: %s",
+                            db["id"], doc["name"], e)
+        elif (details.get("grist-url") != self.cfg.grist_url_for_metabase
                 or details.get("key-id") != self.key_id()
                 or int(details.get("refresh-seconds") or 0) != self.cfg.refresh):
-            mb.write("PUT", f"/api/database/{db['id']}", {"details": self.details(doc_id)},
+            mb.write("PUT", f"/api/database/{db['id']}", {"details": self.details(doc_id, skip_attachments=skip)},
                      what=f"~ database {db['id']}: connection settings updated")
         # The document was edited: its tables or columns may have changed. Ask Metabase for a schema sync, at most
         # once per document per SCHEMA_SYNC_MIN_SECONDS and a few per pass (each sync downloads the document).
