@@ -256,6 +256,10 @@ Essayé sur le banc avec Grist 1.7.22 et son stockage de test (pas un vrai S3) :
 fichiers joints passe de 15,9 Mo à 0,17 Mo au téléchargement ; un fichier ajouté ensuite va directement dehors ;
 les fichiers déplacés restent lisibles depuis Grist ; une seconde exécution du script ne change rien.
 
+Essayé aussi avec Grist en stockage objet (mode `snapshots`, celui de la cible), sur un serveur S3 simulé : un
+document portant 10 Mo de fichiers passe de 10,7 Mo à 0,18 Mo, les deux fichiers sont dans le bucket sous
+`docs/attachments/<document>/`, Grist les sert toujours et Metabase lit le document. Un vrai S3 reste à essayer.
+
 ## 6. Essais du service
 
 Banc local : Grist (espace d'équipe, base PostgreSQL), Metabase v0.65.7.3, le service en conteneur avec un passage
@@ -374,6 +378,36 @@ l'image UBI du service n'a pas été construite.
 | Comptes de l'annuaire | Même identifiant dans Grist et Metabase ; le compte Metabase est créé à la première connexion et reçoit ses bases au passage suivant |
 | `tests/import_test.py` avec un utilisateur de l'annuaire | 29 sur 29 |
 | `tests/invariants.py` | 3 utilisateurs × 5 documents : cohérent |
+
+### Essai sur OpenShift (MicroShift)
+
+`tests/cluster/up-microshift.sh` monte le même banc sur MicroShift 4.19 (OKD, Kubernetes 1.32, CRI-O), un nœud
+dans un conteneur. C'est le code d'OpenShift pour ce qui compte ici : les SCC, le routeur et les `Route`.
+`openshift/metabase-grist.yaml` y est appliqué tel quel, `Route` comprise ; seul le nom de l'image du service change.
+
+| Vérification | Résultat |
+|---|---|
+| SCC | Tous les pods de l'espace de noms sont admis sous `restricted-v2`, avec l'UID que le cluster attribue (1000170000 ici). Aucun UID fixé à la main, aucune SCC ajoutée |
+| Pilote | L'initContainer le copie, Metabase le charge ; le service tourne avec un système de fichiers en lecture seule |
+| `Route` du manifeste | Admise par le routeur ; HTTP redirigé vers HTTPS ; connexion d'un compte de l'annuaire par HTTPS, cookies `Secure` |
+| Mise en place (`bootstrap.py`) | Compte de service connecté par l'annuaire, rôle PostgreSQL, connexion LDAP de Metabase, Secret : sans retouche |
+| `tests/import_test.py` avec un utilisateur de l'annuaire | 29 sur 29 |
+| `tests/invariants.py` | 3 utilisateurs × 7 documents : cohérent |
+| `tests/owners_test.py` | 0 écart avec la réponse de Grist |
+| Délais | Modification dans Grist visible dans Metabase en 38 à 53 s ; nouveau propriétaire servi en 9 s ; propriétaire retiré en 62 s |
+| `tests/load_test.py 30` | 30 documents publiés en 145 s ; un passage toutes les 64 s avec 37 bases |
+| Navigateur | Un compte de l'annuaire se connecte à Metabase et ne voit que sa base |
+| Grist en stockage objet (serveur S3 simulé) | `import_test.py` passe ; un document absent du disque de Grist est repris du bucket au téléchargement, Metabase affiche le bon contenu |
+
+Ce que ce banc ne montre pas :
+
+- **Les `NetworkPolicy`** : cette construction de MicroShift utilise le réseau kindnet, qui les accepte sans les
+  appliquer (tout est resté joignable). Elles n'ont été vérifiées que sur k3s. Sur la cible, OVN-Kubernetes les
+  applique : rejouez-y les sondes du tableau précédent.
+- Le registre interne et la construction de l'image du service (`oc new-build`, image Red Hat) : MicroShift n'en
+  a pas, l'image vient du poste. Les autres images étaient préchargées : leur téléchargement par le cluster n'est
+  pas essayé.
+- Plusieurs nœuds, la classe de stockage du cluster, un vrai S3, l'annuaire et le SSO de l'entreprise.
 | Délais mesurés | Nouveau document utilisable dans Metabase : 44 et 56 s. Valeur modifiée : 28 à 51 s. Nouvelle colonne : 90 s |
 | Premier passage du service après son démarrage | Refusé au réseau une fois (règles pas encore appliquées au nouveau pod), réussi au passage suivant |
 
@@ -413,7 +447,8 @@ fines, les secrets, les NetworkPolicy et les pièges des droits Metabase.
 
 ## 8. Limites connues et avis
 
-**État : le montage tient sur le banc d'essai ; il n'a pas tourné sur un vrai cluster.**
+**État : le montage tient sur le banc d'essai et sur un OpenShift à un nœud (MicroShift) ; il n'a pas tourné
+sur le cluster cible.**
 
 Ce qu'il faut savoir avant de décider :
 
@@ -465,11 +500,13 @@ coûte à Grist ») ; elle suit, comme avant, les documents que les utilisateurs
 
 **Non testé :**
 
-- un vrai cluster OpenShift ; les manifestes n'ont été validés qu'en syntaxe YAML ;
+- le cluster cible : les manifestes ont tourné sur MicroShift (§6), pas sur un OpenShift à plusieurs nœuds ;
+- les `NetworkPolicy` sous OVN-Kubernetes (vérifiées sur k3s seulement) ;
 - la construction de l'image du service sur l'image de base Red Hat (testée sur l'image Python officielle) ;
 - le LDAP : le service suppose que l'e-mail est le même dans Grist et Metabase, et que la synchronisation des
   groupes LDAP de Metabase ne touche pas aux groupes qu'il crée ;
-- le stockage S3 de Grist, plusieurs réplicas Metabase, des documents de plusieurs centaines de Mo.
+- un vrai stockage S3 pour Grist (essayé sur un serveur S3 simulé), plusieurs réplicas Metabase, des documents
+  de plusieurs centaines de Mo.
 
 Le mode « règles Grist » du pilote (une base montrant seulement ce qu'un compte voit) existe toujours pour une base
 ajoutée à la main par un administrateur ; il charge chaque table en mémoire et convient aux documents moyens.

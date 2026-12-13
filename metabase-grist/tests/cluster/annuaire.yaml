@@ -24,6 +24,13 @@ spec:
             - {name: LDAP_TLS, value: "false"}
           ports: [{containerPort: 389}]
           readinessProbe: {tcpSocket: {port: 389}, periodSeconds: 5}
+          # the image declares these two as volumes; CRI-O (OpenShift) does not create them by itself
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/ldap}
+            - {name: config, mountPath: /etc/ldap/slapd.d}
+      volumes:
+        - {name: data, emptyDir: {}}
+        - {name: config, emptyDir: {}}
 ---
 apiVersion: v1
 kind: Service

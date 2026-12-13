@@ -13,7 +13,8 @@ Un cluster à un nœud (k3s dans un conteneur) qui reproduit ce que la cible a d
 | Grist, sa base PostgreSQL, la base de Metabase | Déployés par `grist.yaml` |
 | L'intégration | `openshift/metabase-grist.yaml` du dépôt, appliqué tel quel sauf la `Route` et le nom de l'image du service |
 
-Ce n'est pas un OpenShift : ni SCC, ni `Route`, ni registre interne, ni construction d'image dans le cluster.
+Ce n'est pas un OpenShift : ni SCC, ni `Route`, ni registre interne, ni construction d'image dans le cluster. Pour les SCC
+et les `Route`, voir le banc MicroShift en fin de page.
 
 ## Monter le banc
 
@@ -81,4 +82,31 @@ node tests/cluster/ui.js camille.martin shot accueil
 
 ```bash
 tests/cluster/up.sh down
+```
+
+## Le même banc sur OpenShift (MicroShift)
+
+`up-microshift.sh` remplace k3s par MicroShift 4.19 (OKD) dans un conteneur : SCC, routeur OpenShift, `Route`,
+CRI-O. Les pods tournent sous `restricted-v2` avec l'UID attribué par le cluster, et le manifeste du dépôt est
+appliqué avec sa `Route`. Il faut l'image `grist-metabase-sync:dev` (`docker build -t grist-metabase-sync:dev sync`)
+et, dans `/etc/hosts`, `172.31.0.10 grist.lab.test metabase.lab.test dex.lab.test`.
+
+```bash
+tests/cluster/up-microshift.sh
+```
+
+```bash
+. tests/cluster/env-microshift.sh && python3 tests/cluster/bootstrap.py
+```
+
+Tout ce qui précède s'utilise ensuite de la même façon, après `. tests/cluster/env-microshift.sh`.
+
+Ce banc n'applique pas les `NetworkPolicy` (réseau kindnet) et n'a ni registre interne, ni classe de stockage
+(trois volumes sur le disque du nœud), ni plusieurs nœuds. La `Route` du manifeste répond sur
+`metabase-donnees.apps.127.0.0.1.nip.io` (HTTPS, certificat du routeur) ; les outils de test passent par des
+routes HTTP `*.lab.test` ajoutées pour eux. Dans un bac à sable imbriqué sans `CAP_SYS_RESOURCE`, où aucun pod ne
+démarre, lancez `USHIFT_SANDBOX=1 tests/cluster/up-microshift.sh`.
+
+```bash
+tests/cluster/up-microshift.sh down
 ```
