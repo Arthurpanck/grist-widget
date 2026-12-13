@@ -150,9 +150,6 @@ spec:
             - {name: SYNC_INTERVAL_SECONDS, value: "60"}
             # how often the driver asks Grist whether a queried document changed (it downloads it only then)
             - {name: REFRESH_SECONDS, value: "30"}
-            # a document whose attached files weigh more than this (MB), and more than its data, is read without
-            # them; "-1": always download documents whole (e.g. attached files kept in an external store)
-            - {name: ATTACHMENTS_MAX_MB, value: "20"}
             # "effective": direct owners and team/workspace owners; "direct": owners named on the document only
             - {name: OWNERS, value: "effective"}
             - name: GRIST_API_KEY

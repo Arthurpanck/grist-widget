@@ -117,14 +117,12 @@ services:
       GRIST_ORG: ${GRIST_TEAM:-equipe}
       # Key of the Grist account that is a *viewer* of the team site (written to .env by bootstrap_demo.py).
       GRIST_API_KEY: ${GRIST_SERVICE_API_KEY:-}
-      # Read-only role limited to the columns that say who owns which document and how much each weighs
-      # (sync/grist-db-role.sql).
+      # Read-only role limited to the five tables that say who owns which document (sync/grist-db-role.sql).
       GRIST_DB_DSN: postgresql://grist_metabase_ro:${SYNC_DB_PASS:-}@grist-db:5432/grist
       METABASE_URL: http://metabase:3000
       METABASE_API_KEY: ${METABASE_API_KEY:-}
       SYNC_INTERVAL_SECONDS: ${SYNC_INTERVAL_SECONDS:-30}
       REFRESH_SECONDS: ${REFRESH_SECONDS:-30}
-      ATTACHMENTS_MAX_MB: ${ATTACHMENTS_MAX_MB:-20}
     ports:
       - "127.0.0.1:8085:8080"
 

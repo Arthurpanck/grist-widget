@@ -1,6 +1,6 @@
 info:
   name: Metabase Grist Driver
-  version: 0.3.0
+  version: 0.2.0
   description: >-
     Reads Grist documents (.grist files are SQLite) from a snapshot taken through the Grist REST API.
     Hides Grist's internal tables and uses Grist's column types (dates, references...).
@@ -30,14 +30,6 @@ driver:
         helper-text: >-
           L'instantané ne contient que les tables, colonnes et lignes que le compte de la clé API voit dans Grist
           (reconstruit à partir de l'API des enregistrements, plus lent). Sinon, le document entier est téléchargé.
-      - name: skip-attachments
-        display-name: Ne pas transférer les pièces jointes
-        type: boolean
-        default: false
-        helper-text: >-
-          Pour un document chargé de pièces jointes : le pilote ne télécharge que la structure du document, puis lit
-          les lignes par l'API SQL de Grist. Aucune pièce jointe ne transite ; en échange, Grist ouvre le document.
-          Demande une clé de propriétaire. Sans effet si les règles d'accès ci-dessus sont appliquées.
       - name: refresh-seconds
         display-name: Fraîcheur de l'instantané (secondes)
         type: integer

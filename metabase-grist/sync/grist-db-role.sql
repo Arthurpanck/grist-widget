@@ -23,5 +23,3 @@ GRANT SELECT (id, name)              ON groups       TO grist_metabase_ro;
 GRANT SELECT (group_id, subgroup_id) ON group_groups TO grist_metabase_ro;
 GRANT SELECT (group_id, user_id)     ON group_users  TO grist_metabase_ro;
 GRANT SELECT (user_id, email)        ON logins       TO grist_metabase_ro;
--- sizes of each document (rows, data, attached files) and whether it has access rules; no name, no content
-GRANT SELECT (id, usage)             ON docs         TO grist_metabase_ro;

@@ -112,24 +112,3 @@ def create(user, title):
 
 if __name__ == "__main__":
     print(create(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "Import complet"))
-
-
-def attach(user, doc, megabytes):
-    """Attach a file of that size to the first order. Grist stores attached files inside the document."""
-    import os
-    import urllib.request
-    import uuid
-
-    boundary = uuid.uuid4().hex
-    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="upload"; filename="justificatif.bin"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n").encode() \
-        + os.urandom(int(megabytes * 2**20)) + f"\r\n--{boundary}--\r\n".encode()
-    request = urllib.request.Request(f"{lab.GRIST}/api/docs/{doc}/attachments", data=body, method="POST",
-                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
-                                              "X-Requested-With": "XMLHttpRequest"})
-    with lab.grist_opener(user).open(request, timeout=300) as resp:
-        ids = lab.json.loads(resp.read())
-    status, r = lab.grist(user, "PATCH", f"/api/docs/{doc}/tables/Commandes/records",
-                          {"records": [{"id": 1, "fields": {"Justificatif": ["L", *ids]}}]})
-    assert status == 200, r
-

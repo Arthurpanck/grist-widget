@@ -9,7 +9,7 @@ production.
 | `lab.py` | Agir comme un utilisateur donné sur Grist et sur Metabase (même e-mail des deux côtés) |
 | `invariants.py` | Vérifier la propriété centrale : dans Metabase, chacun interroge exactement les documents dont Grist le dit propriétaire |
 | `owners_test.py` | Comparer la requête SQL des propriétaires à la réponse de Grist ; à relancer après chaque montée de version de Grist |
-| `import_doc.py`, `import_test.py` | Créer un document avec tous les types de colonnes et vérifier comment il arrive dans Metabase (tables, types, références, valeurs, présentation). Avec `--attachments 30`, le document reçoit d'abord 30 Mo de pièces jointes : le service doit le faire lire sans elles, et les mêmes vérifications doivent passer |
+| `import_doc.py`, `import_test.py` | Créer un document avec tous les types de colonnes et vérifier comment il arrive dans Metabase (tables, types, références, valeurs, présentation) |
 | `load_test.py` | Créer N documents d'un coup et mesurer le délai de publication et la durée d'un passage |
 
 ## Utilisateurs

@@ -4,10 +4,7 @@
 Creates the document of import_doc.py as a test user, waits for the sync service to publish it, then checks what
 that user gets in Metabase. Needs the docker compose stack with the sync service (see tests/README.md).
 
-    python3 tests/import_test.py [--user alice] [--keep] [--attachments 30]
-
-With --attachments N, a file of N MB is attached to the document first: the sync service must then have Metabase read
-the document without its attached files, and every check below must hold all the same.
+    python3 tests/import_test.py [--user alice] [--keep]
 """
 import sys
 import time
@@ -37,13 +34,10 @@ def wait(what, probe, seconds=240):
 
 def main(argv):
     user = argv[argv.index("--user") + 1] if "--user" in argv else "alice"
-    megabytes = float(argv[argv.index("--attachments") + 1]) if "--attachments" in argv else 0
     doc = import_doc.create(user, "Import complet (test)")
     print("document", doc)
     try:
-        if megabytes:
-            import_doc.attach(user, doc, megabytes)
-        run(user, doc, megabytes)
+        run(user, doc)
     finally:
         if "--keep" not in argv:
             lab.grist(user, "DELETE", f"/api/docs/{doc}")
@@ -51,17 +45,9 @@ def main(argv):
     return 1 if failures else 0
 
 
-def run(user, doc, megabytes=0):
+def run(user, doc):
     db = wait("publication", lambda: (lambda e: e and not e["hold"] and e["synced"] and e["db"])(
         invariants.published().get(doc)))
-    if megabytes:
-        def skipped():
-            status, database = lab.mb_admin("GET", f"/api/database/{db}")
-            return status == 200 and database["details"].get("skip-attachments") is True
-        started = time.time()
-        wait("the choice to read the document without its attached files", skipped)
-        check(f"read without its {megabytes:g} MB of attached files ({time.time() - started:.0f} s after publication)",
-              True)
 
     def metadata():
         status, meta = lab.mb(user, "GET", f"/api/database/{db}/metadata")

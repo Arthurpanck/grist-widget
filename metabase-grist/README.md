@@ -42,18 +42,10 @@ Il s'agit d'un pilote Metabase qui hérite du pilote SQLite intégré (`driver/s
   Le téléchargement ne fait pas non plus ouvrir le document par Grist (il ne le charge pas en mémoire), parce que
   le compte de service est propriétaire : Grist copie alors le fichier tel quel. Voir « Ce que le connecteur coûte
   à Grist » au §6.
-  L'instantané est obtenu de l'une de trois façons :
+  L'instantané est obtenu de l'une de deux façons :
   - **Mode API** (par défaut) : `GET /api/docs/:docId/download?nohistory=true` avec la clé API d'un compte
     Grist. Il n'y a aucun volume partagé, cela fonctionne avec le stockage S3 de Grist et cela traverse le réseau
     du cluster.
-  - **Sans les pièces jointes** (case *Ne pas transférer les pièces jointes*, cochée automatiquement par le
-    service, §3) : Grist range les fichiers joints dans le document lui-même et n'a pas de téléchargement qui les
-    laisse de côté. Le pilote télécharge alors la copie « structure seule » du document (ni lignes, ni fichiers :
-    quelques centaines de ko), puis lit les lignes de chaque table par pages de 20 000 avec l'API SQL de Grist,
-    qui rend les valeurs telles que le fichier les stocke. Le résultat est le fichier que Grist aurait envoyé,
-    moins les fichiers joints ; la suite du traitement est la même. Contrepartie : Grist doit ouvrir le document
-    (il l'est en général déjà, puisqu'une actualisation suit une modification). Si cette lecture échoue (Grist
-    sans API SQL, table trop lente), le pilote télécharge le document entier.
   - **Mode « règles Grist »** (case *Appliquer les règles d'accès Grist de ce compte*) : la copie est reconstruite
     depuis l'API `/records`, que Grist filtre avec les règles du compte de la clé (lignes, colonnes, tables). La
     base Metabase ne contient alors que ce que ce compte voit dans Grist (voir [SECURITE.md](SECURITE.md) §6).
@@ -124,7 +116,7 @@ autres propriétaires du document) le voit. S'il rend le document privé dans Gr
 
 1. Il liste les documents de l'espace d'équipe avec un **compte de service Grist, propriétaire de l'équipe**
    (API REST). Ce rôle lui permet de télécharger aussi les documents dont les règles d'accès brident les lecteurs.
-2. Il lit qui en est propriétaire dans la base PostgreSQL de Grist, avec un rôle en lecture seule limité à six
+2. Il lit qui en est propriétaire dans la base PostgreSQL de Grist, avec un rôle en lecture seule limité à cinq
    tables (`sync/grist-db-role.sql`), sans accès aux clés API ni aux noms de documents. Grist range l'héritage
    équipe → dossier → document sous forme de groupes emboîtés : la requête suit cette chaîne.
 3. Il aligne Metabase : une base (pilote `grist`) et un groupe par document ; la base est fermée à tous les autres
@@ -152,14 +144,6 @@ Autres comportements :
   administrateur règle ensuite à la main dans Metabase est conservé. Le service lit ces réglages dans une copie
   du document sans ses lignes (quelques centaines de ko, même pour un gros document), sans le faire ouvrir par
   Grist ;
-- **les pièces jointes ne transitent pas quand elles pèsent lourd.** Grist note dans sa base le poids des données
-  et des fichiers joints de chaque document. Quand les fichiers joints dépassent `ATTACHMENTS_MAX_MB` (20 Mo) et
-  pèsent plus que les données, le service fait lire le document sans eux (§2) ; il revient au téléchargement
-  entier si leur poids retombe sous la moitié de ces seuils. En dessous, le téléchargement entier reste préférable :
-  il ne fait pas ouvrir le document par Grist. `ATTACHMENTS_MAX_MB=-1` désactive ce choix. Dans tous les cas,
-  Metabase ne conserve ni n'affiche aucune pièce jointe. Le rôle PostgreSQL du service doit pouvoir lire
-  `docs(id, usage)` : sur une installation existante, rejouez `sync/grist-db-role.sql`. Sans ce droit, le service
-  le signale une fois dans son journal et les documents sont téléchargés entiers ;
 - Metabase relit la structure de chaque base une fois par jour, à une heure répartie selon le document ; quand un
   document est modifié, le service demande une relecture, au plus une par document toutes les
   `SCHEMA_SYNC_MIN_SECONDS` (60) et cinq par passage ;
@@ -335,28 +319,6 @@ un passage ; vider 100 groupes prenait 60 s (un appel par membre).
   0 différence. Si Grist ne fournit pas cette copie, le service revient à l'API, qui ouvre le document.
 - Ce qui reste à la charge de Grist est du disque et du processeur, pas de la mémoire : à chaque téléchargement il
   copie le fichier du document sur son disque avant de l'envoyer.
-
-**Pièces jointes** (`tests/import_test.py --attachments 30`) :
-
-| Mesure | Résultat |
-|---|---|
-| Document de test avec 30 Mo de pièces jointes, téléchargé entier | 31,7 Mo transférés à chaque actualisation |
-| Le même, lu sans ses pièces jointes | **197 ko** (193 ko de structure, 4 ko de lignes) |
-| Délai avant que le service bascule le document, après l'ajout des fichiers | 34 s (le temps que Grist note le nouveau poids) |
-| Les 29 vérifications d'import sur ce document | 29 sur 29, identiques au téléchargement entier |
-| Document de 300 000 lignes lu par cette voie | Prêt en 5,5 s ; schéma, types, clés étrangères, agrégats et 600 lignes comparés au téléchargement entier : identiques |
-| Cellules lues par l'API SQL de Grist et dans le fichier, sur 21 documents | 23 926 cellules, 0 différence |
-
-- Contrepartie mesurée : Grist ouvre le document pour répondre (+52 Mo pour un petit, +400 Mo pour 300 000 lignes,
-  gardés 2 à 3 min), sauf s'il est déjà ouvert parce qu'on vient de le modifier. C'est pourquoi le service ne
-  choisit cette voie que lorsque les fichiers joints pèsent plus que les données.
-- Un document créé puis aussitôt chargé de fichiers est téléchargé entier une première fois, avant que Grist ait
-  noté son poids. Un document déjà lourd au moment où le service le découvre est lu sans ses fichiers dès le début.
-- Metabase vérifie tout changement de réglage en lisant le document, et abandonne après 10 s. Si la bascule
-  échoue pour cette raison (document très volumineux), le service garde l'ancien mode et réessaie une heure plus
-  tard.
-- Non testé : une table assez large pour que Grist mette plus d'une seconde à en lire 20 000 lignes (le pilote
-  réduit alors la page, jusqu'à 300 lignes environ, avant de revenir au téléchargement entier).
 - SQL natif (administrateur) sur une base publiée : `ATTACH`, extensions et écritures refusés.
 - Service lancé avec un UID arbitraire, système de fichiers en lecture seule, sans capacités : passage correct.
 - `scripts/smoke_test.py` sur la pile complète : 9 vérifications sur 9.
@@ -449,16 +411,16 @@ Ce qu'il faut savoir avant de décider :
 7. **Documents privés** (héritage de l'équipe coupé) : non publiés, même un propriétaire de l'équipe ne les voit
    pas.
 8. **Une base Metabase par document.** Pas de jointure entre documents dans l'éditeur graphique.
-9. **Ce qui ne passe pas dans Metabase** : les pièces jointes (jamais conservées ni affichées ; elles ne transitent
-   avec le document que tant qu'elles pèsent moins de 20 Mo ou moins que les données, voir `ATTACHMENTS_MAX_MB`
-   au §3. Si Grist range les pièces jointes dans un stockage externe, elles ne sont déjà plus dans le document :
-   mettez `ATTACHMENTS_MAX_MB=-1`) ; les tables de synthèse (à refaire avec *Résumer*) ;
+9. **Ce qui ne passe pas dans Metabase** : les pièces jointes (elles n'apparaissent pas, mais leurs fichiers sont
+   stockés dans le document et donc transférés à chaque téléchargement : un document chargé de pièces jointes
+   lourdes et souvent modifié coûte du réseau et du disque, pas de mémoire) ; les tables de synthèse (à refaire
+   avec *Résumer*) ;
    les listes (`ChoiceList`, `RefList`) arrivent en texte « a, b », filtrables par « contient » mais pas une valeur
    par ligne ; les noms de tables sont les identifiants Grist ; une formule sans type qui renvoie une date arrive
    en texte : donnez-lui le type Date dans Grist. Après un changement de version du pilote, lancez *Synchroniser
    le schéma* sur les bases existantes (sinon Metabase le fait dans les 24 h).
-10. **Le service dépend du schéma interne de Grist** (cinq tables de droits, et `docs.usage` pour le poids des
-   documents) et le pilote de l'API interne des pilotes Metabase. Épinglez les deux versions ; rejouez `tests/owners_test.py` et `scripts/smoke_test.py` avant
+10. **Le service dépend du schéma interne de Grist** (cinq tables de droits) et le pilote de l'API interne des
+   pilotes Metabase. Épinglez les deux versions ; rejouez `tests/owners_test.py` et `scripts/smoke_test.py` avant
    chaque montée de version. D'après le
    [journal des changements](https://github.com/metabase/metabase/blob/master/docs/developers-guide/driver-changelog.md),
    une seule version de Metabase entre 0.50 et 0.65 a cassé une fonction de ce type.
