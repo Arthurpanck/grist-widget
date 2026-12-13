@@ -237,8 +237,8 @@ léger, sans rien changer au connecteur.
 
 1. **Le stockage.** Grist utilise pour cela le stockage objet (S3, MinIO) déjà configuré pour les versions des
    documents ; `GRIST_EXTERNAL_ATTACHMENTS_MODE` doit rester à sa valeur par défaut, `snapshots`.
-2. **Le réglage est propre à chaque document** (*Paramètres du document → Stockage des pièces jointes →
-   Externe*, puis transfert des fichiers existants). Grist n'a pas de réglage global. Pour l'appliquer à tout
+2. **Le réglage est propre à chaque document** (dans les paramètres du document : choisir le stockage externe
+   des pièces jointes, puis lancer le transfert des fichiers existants). Grist n'a pas de réglage global. Pour l'appliquer à tout
    l'espace d'équipe, `scripts/externalize_attachments.py` le fait document par document avec la clé d'un
    propriétaire : sans `--apply` il indique seulement où chaque document range ses fichiers, `--doc ID` le limite à
    un document pour un premier essai. Il peut être relancé à tout moment, par exemple chaque mois pour les
